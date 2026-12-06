@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: tw-stock-monitor
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: TW_MONITOR_POLL_INTERVAL
+        value: "900"
+      - key: TW_MONITOR_DATA_DIR
+        value: /app/backend/data

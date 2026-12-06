@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import re
+import time
+from typing import Any
+
+import httpx
+import yfinance as yf
+
+from app.config import (
+    KNOWN_TICKERS,
+    classify_market_cap_tier,
+    get_fallback_market_cap,
+    is_etf_symbol,
+)
+from app.models import QuoteSnapshot, RawFinancialMetrics
+
+logger = logging.getLogger(__name__)
+
+TW_SYMBOL_PATTERN = re.compile(r"^[0-9]{4,6}[A-Z]?$")
+
+TWSE_BWIBBU_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+TWSE_STOCK_DAY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+TPEX_QUOTES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
+TPEX_PERATIO_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+}
+
+
+def validate_tw_symbol(symbol: str) -> str:
+    cleaned = symbol.strip().upper().replace(".TW", "").replace(".TWO", "")
+    if not TW_SYMBOL_PATTERN.match(cleaned):
+        raise ValueError(
+            f"無效的台股代號格式：'{symbol}'。請輸入 4~6 碼台股代號（例如 2330、0050、00631L）。"
+        )
+    return cleaned
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return float(val)
+    s = str(val).strip().replace(",", "").replace("%", "")
+    if not s or s in {"-", "--", "N/A", "NaN", "None"}:
+        return None
+    try:
+        f = float(s)
+        if math.isnan(f) or math.isinf(f):
+            return None
+        return f
+    except ValueError:
+        return None
+
+
+def _safe_int(val: Any) -> int | None:
+    f = _safe_float(val)
+    return int(f) if f is not None else None
+
+
+class TWSECache:
+    """In-memory TTL cache for TWSE & TPEX OpenAPI bulk endpoints."""
+
+    def __init__(self, ttl_seconds: int = 600, fail_backoff_seconds: int = 30) -> None:
+        self.ttl = ttl_seconds
+        self.fail_backoff = fail_backoff_seconds
+        self._bwibbu: dict[str, dict[str, Any]] = {}
+        self._bwibbu_ts: float = 0.0
+        self._bwibbu_fail_ts: float = 0.0
+        self._day_all: dict[str, dict[str, Any]] = {}
+        self._day_all_ts: float = 0.0
+        self._day_all_fail_ts: float = 0.0
+        self._tpex_quotes: dict[str, dict[str, Any]] = {}
+        self._tpex_quotes_ts: float = 0.0
+        self._tpex_quotes_fail_ts: float = 0.0
+        self._tpex_pe: dict[str, dict[str, Any]] = {}
+        self._tpex_pe_ts: float = 0.0
+        self._tpex_pe_fail_ts: float = 0.0
+        self._lock = asyncio.Lock()
+
+    def _needs_refresh(self, data: dict[str, Any], ts: float, fail_ts: float) -> bool:
+        now = time.monotonic()
+        if fail_ts > 0 and (now - fail_ts) < self.fail_backoff:
+            return False
+        return not data or (now - ts) > self.ttl
+
+    async def get_bwibbu(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._bwibbu, self._bwibbu_ts, self._bwibbu_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._bwibbu, self._bwibbu_ts, self._bwibbu_fail_ts):
+                    await self._refresh_bwibbu()
+        return self._bwibbu.get(symbol)
+
+    async def get_day_all(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._day_all, self._day_all_ts, self._day_all_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._day_all, self._day_all_ts, self._day_all_fail_ts):
+                    await self._refresh_day_all()
+        return self._day_all.get(symbol)
+
+    async def get_tpex_quote(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._tpex_quotes, self._tpex_quotes_ts, self._tpex_quotes_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._tpex_quotes, self._tpex_quotes_ts, self._tpex_quotes_fail_ts):
+                    await self._refresh_tpex_quotes()
+        return self._tpex_quotes.get(symbol)
+
+    async def get_tpex_pe(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._tpex_pe, self._tpex_pe_ts, self._tpex_pe_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._tpex_pe, self._tpex_pe_ts, self._tpex_pe_fail_ts):
+                    await self._refresh_tpex_pe()
+        return self._tpex_pe.get(symbol)
+
+    async def _refresh_bwibbu(self) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = await client.get(TWSE_BWIBBU_URL)
+                resp.raise_for_status()
+                rows = resp.json()
+                if isinstance(rows, list):
+                    self._bwibbu = {
+                        str(r.get("Code", "")).strip().upper(): r
+                        for r in rows
+                        if r.get("Code")
+                    }
+                    self._bwibbu_ts = time.monotonic()
+                    self._bwibbu_fail_ts = 0.0
+        except Exception as exc:
+            self._bwibbu_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TWSE BWIBBU_ALL: %s", exc)
+
+    async def _refresh_day_all(self) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = await client.get(TWSE_STOCK_DAY_URL)
+                resp.raise_for_status()
+                rows = resp.json()
+                if isinstance(rows, list):
+                    self._day_all = {
+                        str(r.get("Code", "")).strip().upper(): r
+                        for r in rows
+                        if r.get("Code")
+                    }
+                    self._day_all_ts = time.monotonic()
+                    self._day_all_fail_ts = 0.0
+        except Exception as exc:
+            self._day_all_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TWSE STOCK_DAY_ALL: %s", exc)
+
+    async def _refresh_tpex_quotes(self) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = await client.get(TPEX_QUOTES_URL)
+                resp.raise_for_status()
+                rows = resp.json()
+                if isinstance(rows, list):
+                    self._tpex_quotes = {
+                        str(r.get("SecuritiesCompanyCode", "")).strip().upper(): r
+                        for r in rows
+                        if r.get("SecuritiesCompanyCode")
+                    }
+                    self._tpex_quotes_ts = time.monotonic()
+                    self._tpex_quotes_fail_ts = 0.0
+        except Exception as exc:
+            self._tpex_quotes_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TPEX mainboard quotes: %s", exc)
+
+    async def _refresh_tpex_pe(self) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = await client.get(TPEX_PERATIO_URL)
+                resp.raise_for_status()
+                rows = resp.json()
+                if isinstance(rows, list):
+                    self._tpex_pe = {
+                        str(r.get("SecuritiesCompanyCode", "")).strip().upper(): r
+                        for r in rows
+                        if r.get("SecuritiesCompanyCode")
+                    }
+                    self._tpex_pe_ts = time.monotonic()
+                    self._tpex_pe_fail_ts = 0.0
+        except Exception as exc:
+            self._tpex_pe_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TPEX PE ratio analysis: %s", exc)
+
+
+class MarketDataProvider:
+    def __init__(self) -> None:
+        self.twse_cache = TWSECache(ttl_seconds=600)
+
+    async def resolve_symbol_meta(self, symbol: str) -> tuple[str, str, bool]:
+        """Return (name, sector, is_etf) for a validated Taiwan stock symbol."""
+        sym = validate_tw_symbol(symbol)
+        if sym in KNOWN_TICKERS:
+            meta = KNOWN_TICKERS[sym]
+            return meta["name"], meta["sector"], bool(meta["is_etf"])
+
+        bw = await self.twse_cache.get_bwibbu(sym)
+        if bw and bw.get("Name"):
+            etf = is_etf_symbol(sym)
+            return str(bw["Name"]).strip(), "ETF" if etf else "台股上市", etf
+
+        day = await self.twse_cache.get_day_all(sym)
+        if day and day.get("Name"):
+            etf = is_etf_symbol(sym)
+            return str(day["Name"]).strip(), "ETF" if etf else "台股上市", etf
+
+        tpex_q = await self.twse_cache.get_tpex_quote(sym)
+        if tpex_q and tpex_q.get("CompanyName"):
+            etf = is_etf_symbol(sym)
+            return str(tpex_q["CompanyName"]).strip(), "ETF" if etf else "台股上櫃", etf
+
+        tpex_pe = await self.twse_cache.get_tpex_pe(sym)
+        if tpex_pe and tpex_pe.get("CompanyName"):
+            etf = is_etf_symbol(sym)
+            return str(tpex_pe["CompanyName"]).strip(), "ETF" if etf else "台股上櫃", etf
+
+        etf = is_etf_symbol(sym)
+        return sym, "ETF" if etf else "台股", etf
+
+    async def fetch_market_and_financials(
+        self, symbol: str
+    ) -> tuple[QuoteSnapshot, RawFinancialMetrics]:
+        sym = validate_tw_symbol(symbol)
+        known = KNOWN_TICKERS.get(sym, {})
+        etf = bool(known.get("is_etf", is_etf_symbol(sym)))
+
+        twse_bw, twse_day = await asyncio.gather(
+            self.twse_cache.get_bwibbu(sym),
+            self.twse_cache.get_day_all(sym),
+        )
+
+        # If not found on TWSE, check TPEX (OTC / 上櫃)
+        tpex_q: dict[str, Any] | None = None
+        tpex_pe: dict[str, Any] | None = None
+        if not twse_bw and not twse_day:
+            tpex_q, tpex_pe = await asyncio.gather(
+                self.twse_cache.get_tpex_quote(sym),
+                self.twse_cache.get_tpex_pe(sym),
+            )
+
+        # Fetch Yahoo Finance data in a worker thread (yfinance is synchronous)
+        yf_data = await asyncio.to_thread(self._fetch_yfinance_sync, sym, etf)
+
+        name = (
+            known.get("name")
+            or (twse_bw.get("Name") if twse_bw else None)
+            or (twse_day.get("Name") if twse_day else None)
+            or (tpex_q.get("CompanyName") if tpex_q else None)
+            or (tpex_pe.get("CompanyName") if tpex_pe else None)
+            or yf_data.get("name")
+            or sym
+        )
+        name = str(name).strip()
+        sector = (
+            known.get("sector")
+            or yf_data.get("sector")
+            or ("ETF" if etf else ("台股上櫃" if (tpex_q or tpex_pe) else "台股"))
+        )
+        market = (
+            yf_data.get("market")
+            or ("TWSE" if (twse_bw or twse_day) else ("TPEX" if (tpex_q or tpex_pe) else "TWSE/TPEX"))
+        )
+
+        # Price & change: prefer Yahoo Finance intraday/latest close, fallback to TWSE/TPEX
+        price = yf_data.get("price")
+        prev_close = yf_data.get("previous_close")
+        change = yf_data.get("change")
+        change_pct = yf_data.get("change_percent")
+        volume = yf_data.get("volume")
+
+        if price is None and twse_day:
+            price = _safe_float(twse_day.get("ClosingPrice"))
+            twse_change = _safe_float(twse_day.get("Change"))
+            if price is not None and twse_change is not None:
+                change = twse_change
+                prev_close = round(price - twse_change, 2)
+                if prev_close and prev_close > 0:
+                    change_pct = round((twse_change / prev_close) * 100.0, 2)
+            volume = _safe_int(twse_day.get("TradeVolume"))
+        elif price is None and tpex_q:
+            price = _safe_float(tpex_q.get("Close"))
+            tpex_change = _safe_float(tpex_q.get("Change"))
+            if price is not None and tpex_change is not None:
+                change = tpex_change
+                prev_close = round(price - tpex_change, 2)
+                if prev_close and prev_close > 0:
+                    change_pct = round((tpex_change / prev_close) * 100.0, 2)
+            volume = _safe_int(tpex_q.get("TradingShares"))
+
+        # PE ratio: prefer official TWSE/TPEX PE, fallback to Yahoo Finance
+        twse_pe = _safe_float(twse_bw.get("PEratio")) if twse_bw else None
+        twse_pb = _safe_float(twse_bw.get("PBratio")) if twse_bw else None
+        twse_dy = _safe_float(twse_bw.get("DividendYield")) if twse_bw else None
+
+        otc_pe = _safe_float(tpex_pe.get("PriceEarningRatio")) if tpex_pe else None
+        otc_pb = _safe_float(tpex_pe.get("PriceBookRatio")) if tpex_pe else None
+        otc_dy = _safe_float(tpex_pe.get("YieldRatio")) if tpex_pe else None
+
+        official_pe = twse_pe if (twse_pe is not None and twse_pe > 0) else (
+            otc_pe if (otc_pe is not None and otc_pe > 0) else None
+        )
+        pe_ratio = official_pe if official_pe is not None else yf_data.get("pe_ratio")
+        pb_ratio = (
+            twse_pb
+            if twse_pb is not None
+            else (otc_pb if otc_pb is not None else yf_data.get("pb_ratio"))
+        )
+        dividend_yield = (
+            twse_dy
+            if twse_dy is not None
+            else (otc_dy if otc_dy is not None else yf_data.get("dividend_yield"))
+        )
+
+        sources: list[str] = []
+        if twse_bw or twse_day:
+            sources.append("TWSE OpenAPI")
+        if tpex_q or tpex_pe:
+            sources.append("TPEX OpenAPI")
+        if yf_data.get("ok"):
+            sources.append(f"Yahoo Finance ({yf_data.get('yf_symbol', sym + '.TW')})")
+
+        market_cap = yf_data.get("market_cap")
+        if market_cap is None:
+            market_cap = get_fallback_market_cap(sym)
+        market_cap_tier = classify_market_cap_tier(market_cap, is_etf=etf)
+
+        quote = QuoteSnapshot(
+            symbol=sym,
+            name=name,
+            sector=sector,
+            is_etf=etf,
+            market=market,
+            price=round(price, 2) if price is not None else None,
+            previous_close=round(prev_close, 2) if prev_close is not None else None,
+            change=round(change, 2) if change is not None else None,
+            change_percent=round(change_pct, 2) if change_pct is not None else None,
+            volume=volume,
+            avg_volume_20d=yf_data.get("avg_volume_20d"),
+            market_cap=round(market_cap, 2) if market_cap is not None else None,
+            market_cap_tier=market_cap_tier,
+            ma5=round(yf_data["ma5"], 2) if yf_data.get("ma5") is not None else None,
+            ma20=round(yf_data["ma20"], 2) if yf_data.get("ma20") is not None else None,
+            ma60=round(yf_data["ma60"], 2) if yf_data.get("ma60") is not None else None,
+            rsi_14=round(yf_data["rsi_14"], 2) if yf_data.get("rsi_14") is not None else None,
+            volatility_pct=round(yf_data["volatility_pct"], 2)
+            if yf_data.get("volatility_pct") is not None
+            else None,
+            high_52w=round(yf_data["high_52w"], 2) if yf_data.get("high_52w") is not None else None,
+            low_52w=round(yf_data["low_52w"], 2) if yf_data.get("low_52w") is not None else None,
+            dividend_yield=round(dividend_yield, 2) if dividend_yield is not None else None,
+            pb_ratio=round(pb_ratio, 2) if pb_ratio is not None else None,
+            price_history=yf_data.get("price_history", []),
+            data_source=" + ".join(sources) if sources else "離線/暫無即時報價",
+        )
+
+        raw_metrics = RawFinancialMetrics(
+            eps=round(yf_data["eps"], 2) if yf_data.get("eps") is not None else None,
+            gross_margin=round(yf_data["gross_margin"], 2)
+            if yf_data.get("gross_margin") is not None
+            else None,
+            pe_ratio=round(pe_ratio, 2) if pe_ratio is not None else None,
+            revenue_yoy=round(yf_data["revenue_yoy"], 2)
+            if yf_data.get("revenue_yoy") is not None
+            else None,
+            revenue_qoq=round(yf_data["revenue_qoq"], 2)
+            if yf_data.get("revenue_qoq") is not None
+            else None,
+            eps_period="ETF 不適用企業 EPS" if etf else "近四季累計 (TTM)",
+            margin_period="ETF 不適用企業毛利率" if etf else "最新季度財報",
+            yoy_label="近一年報酬率 (YoY)" if etf else "營收年增率 (YoY)",
+            qoq_label="近一季報酬率 (QoQ)" if etf else "營收季增率 (QoQ)",
+            data_sources=sources,
+        )
+
+        return quote, raw_metrics
+
+    def _fetch_yfinance_sync(self, sym: str, is_etf: bool) -> dict[str, Any]:
+        result: dict[str, Any] = {"ok": False}
+        candidates = [(f"{sym}.TW", "TWSE"), (f"{sym}.TWO", "TPEX")]
+
+        for yf_sym, market in candidates:
+            try:
+                ticker = yf.Ticker(yf_sym)
+                hist = ticker.history(period="1y", interval="1d", auto_adjust=False)
+                if hist is None or hist.empty:
+                    continue
+
+                closes = hist["Close"].dropna()
+                if closes.empty:
+                    continue
+
+                latest_price = _safe_float(closes.iloc[-1])
+                prev_close = (
+                    _safe_float(closes.iloc[-2]) if len(closes) >= 2 else latest_price
+                )
+                change = (
+                    (latest_price - prev_close)
+                    if (latest_price is not None and prev_close is not None)
+                    else None
+                )
+                change_pct = (
+                    (change / prev_close * 100.0)
+                    if (change is not None and prev_close and prev_close > 0)
+                    else None
+                )
+                latest_vol = (
+                    _safe_int(hist["Volume"].iloc[-1])
+                    if "Volume" in hist.columns
+                    else None
+                )
+                avg_volume_20d: int | None = None
+                if "Volume" in hist.columns:
+                    vols = hist["Volume"].dropna().tail(20)
+                    if not vols.empty:
+                        avg_volume_20d = _safe_int(vols.mean())
+
+                ma5 = _safe_float(closes.tail(5).mean()) if len(closes) >= 5 else None
+                ma20 = _safe_float(closes.tail(20).mean()) if len(closes) >= 20 else None
+                ma60 = _safe_float(closes.tail(60).mean()) if len(closes) >= 60 else None
+
+                # 14-day RSI
+                rsi_14: float | None = None
+                if len(closes) >= 15:
+                    deltas = closes.diff().dropna().tail(14)
+                    gains = deltas.clip(lower=0.0)
+                    losses = (-deltas).clip(lower=0.0)
+                    avg_gain = _safe_float(gains.mean())
+                    avg_loss = _safe_float(losses.mean())
+                    if avg_gain is not None and avg_loss is not None:
+                        if avg_loss == 0:
+                            rsi_14 = 100.0 if avg_gain > 0 else 50.0
+                        else:
+                            rs = avg_gain / avg_loss
+                            rsi_14 = 100.0 - (100.0 / (1.0 + rs))
+
+                # Annualized volatility over recent 60 trading days (%)
+                volatility_pct: float | None = None
+                if len(closes) >= 20:
+                    rets = closes.pct_change().dropna().tail(60)
+                    if len(rets) >= 10:
+                        std_val = _safe_float(rets.std())
+                        if std_val is not None:
+                            volatility_pct = std_val * math.sqrt(252.0) * 100.0
+
+                high_52w = _safe_float(hist["High"].max()) if "High" in hist.columns else None
+                low_52w = _safe_float(hist["Low"].min()) if "Low" in hist.columns else None
+
+                # Last 30 trading days for mini chart
+                tail_hist = closes.tail(30)
+                price_history = [
+                    {"date": idx.strftime("%m/%d"), "close": round(float(val), 2)}
+                    for idx, val in tail_hist.items()
+                ]
+
+                info: dict[str, Any] = {}
+                try:
+                    info = ticker.info or {}
+                except Exception as exc:
+                    logger.debug("yfinance info failed for %s: %s", yf_sym, exc)
+
+                market_cap = _safe_float(info.get("marketCap"))
+                if market_cap is None:
+                    market_cap = _safe_float(info.get("totalAssets"))
+                pe_ratio = _safe_float(info.get("trailingPE")) or _safe_float(
+                    info.get("forwardPE")
+                )
+                pb_ratio = _safe_float(info.get("priceToBook"))
+                dy_raw = _safe_float(info.get("dividendYield"))
+                # yfinance dividendYield can be either 0.025 (2.5%) or already 2.5 depending on version
+                dividend_yield = None
+                if dy_raw is not None:
+                    dividend_yield = dy_raw * 100.0 if dy_raw < 0.5 else dy_raw
+
+                eps: float | None = None
+                gross_margin: float | None = None
+                rev_yoy: float | None = None
+                rev_qoq: float | None = None
+
+                if is_etf:
+                    # For ETFs, measure YoY (1-year return) and QoQ (~63 trading days return)
+                    if latest_price is not None and len(closes) >= 20:
+                        first_price = _safe_float(closes.iloc[0])
+                        if first_price and first_price > 0:
+                            rev_yoy = (latest_price - first_price) / first_price * 100.0
+                        q_idx = max(0, len(closes) - 63)
+                        q_price = _safe_float(closes.iloc[q_idx])
+                        if q_price and q_price > 0:
+                            rev_qoq = (latest_price - q_price) / q_price * 100.0
+                else:
+                    eps = _safe_float(info.get("trailingEps"))
+                    gm_raw = _safe_float(info.get("grossMargins"))
+                    # Yahoo Finance returns 0.0 as a placeholder for banks/financials that do not report GAAP Gross Profit
+                    if gm_raw is not None and gm_raw != 0.0:
+                        gross_margin = gm_raw * 100.0 if abs(gm_raw) <= 1.5 else gm_raw
+                    rg_raw = _safe_float(info.get("revenueGrowth"))
+                    if rg_raw is not None:
+                        rev_yoy = rg_raw * 100.0 if abs(rg_raw) <= 5.0 else rg_raw
+
+                    # Extract quarterly income statement for QoQ, and backup Gross Margin / YoY / EPS
+                    try:
+                        q_stmt = ticker.quarterly_income_stmt
+                        if q_stmt is not None and not q_stmt.empty:
+                            rev_row = self._find_stmt_row(
+                                q_stmt, ["Total Revenue", "Operating Revenue"]
+                            )
+                            gp_row = self._find_stmt_row(q_stmt, ["Gross Profit"])
+                            eps_row = self._find_stmt_row(
+                                q_stmt, ["Diluted EPS", "Basic EPS"]
+                            )
+
+                            if rev_row is not None:
+                                vals = [
+                                    _safe_float(v)
+                                    for v in rev_row.values
+                                    if _safe_float(v) is not None
+                                ]
+                                if len(vals) >= 2 and vals[1] and vals[1] != 0:
+                                    rev_qoq = (vals[0] - vals[1]) / abs(vals[1]) * 100.0
+                                if (
+                                    rev_yoy is None
+                                    and len(vals) >= 5
+                                    and vals[4]
+                                    and vals[4] != 0
+                                ):
+                                    rev_yoy = (vals[0] - vals[4]) / abs(vals[4]) * 100.0
+
+                            if (
+                                gross_margin is None
+                                and rev_row is not None
+                                and gp_row is not None
+                            ):
+                                r0 = _safe_float(rev_row.iloc[0])
+                                g0 = _safe_float(gp_row.iloc[0])
+                                if r0 and r0 > 0 and g0 is not None:
+                                    gross_margin = (g0 / r0) * 100.0
+
+                            if eps is None and eps_row is not None:
+                                eps_vals = [
+                                    _safe_float(v)
+                                    for v in eps_row.values[:4]
+                                    if _safe_float(v) is not None
+                                ]
+                                if eps_vals:
+                                    eps = sum(eps_vals)
+                    except Exception as exc:
+                        logger.debug(
+                            "yfinance quarterly_income_stmt failed for %s: %s",
+                            yf_sym,
+                            exc,
+                        )
+
+                result.update(
+                    {
+                        "ok": True,
+                        "yf_symbol": yf_sym,
+                        "market": market,
+                        "name": info.get("shortName") or info.get("longName"),
+                        "sector": info.get("sector"),
+                        "price": latest_price,
+                        "previous_close": prev_close,
+                        "change": change,
+                        "change_percent": change_pct,
+                        "volume": latest_vol,
+                        "avg_volume_20d": avg_volume_20d,
+                        "market_cap": market_cap,
+                        "ma5": ma5,
+                        "ma20": ma20,
+                        "ma60": ma60,
+                        "rsi_14": rsi_14,
+                        "volatility_pct": volatility_pct,
+                        "high_52w": high_52w,
+                        "low_52w": low_52w,
+                        "price_history": price_history,
+                        "pe_ratio": pe_ratio,
+                        "pb_ratio": pb_ratio,
+                        "dividend_yield": dividend_yield,
+                        "eps": eps,
+                        "gross_margin": gross_margin,
+                        "revenue_yoy": rev_yoy,
+                        "revenue_qoq": rev_qoq,
+                    }
+                )
+                return result
+            except Exception as exc:
+                logger.warning("yfinance fetch error for %s: %s", yf_sym, exc)
+                continue
+
+        return result
+
+    @staticmethod
+    def _find_stmt_row(df: Any, candidates: list[str]) -> Any:
+        for name in candidates:
+            if name in df.index:
+                return df.loc[name]
+        return None

@@ -1,0 +1,610 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+
+from app.config import LARGE_CAP_UNIVERSE
+from app.database import MonitorDatabase
+from app.engine.analyzer import analyze_financial_metrics
+from app.engine.decision import generate_decision
+from app.engine.pipeline import AnalysisPipeline
+from app.engine.predictor import generate_prediction
+from app.main import create_app
+from app.models import EarningsBrief, NewsItem, QuoteSnapshot, RawFinancialMetrics
+
+
+def _make_sentiment(score: float, label: str) -> dict[str, int | float | str]:
+    return {
+        "total": 2,
+        "bullish_count": 2 if label == "利多" else 0,
+        "bearish_count": 2 if label == "利空" else 0,
+        "neutral_count": 2 if label == "中立" else 0,
+        "average_polarity": (score - 50.0) / 50.0,
+        "score_0_100": score,
+        "overall_label": label,
+    }
+
+
+def test_prediction_bullish_stock_has_positive_upside_and_valid_band():
+    quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=1000.0,
+        market_cap=26_000_000_000_000.0,
+        ma5=985.0,
+        ma20=950.0,
+        ma60=910.0,
+        rsi_14=60.0,
+        volatility_pct=24.0,
+    )
+    raw = RawFinancialMetrics(
+        eps=48.0,
+        gross_margin=57.0,
+        pe_ratio=16.0,
+        revenue_yoy=32.0,
+        revenue_qoq=11.0,
+    )
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(82.0, "利多"))
+    pred = generate_prediction(quote, raw, metrics, decision)
+
+    assert pred.horizon_days == 30
+    assert pred.predicted_return_pct > 5.0
+    assert pred.predicted_return_pct <= 22.0
+    assert pred.direction == "看多"
+    assert pred.predicted_price is not None and pred.predicted_price > 1000.0
+    assert pred.predicted_low is not None and pred.predicted_high is not None
+    assert pred.predicted_low < pred.predicted_price < pred.predicted_high
+    assert len(pred.factors) == 4
+    assert 32.0 <= pred.confidence <= 92.0
+
+
+def test_prediction_bearish_stock_has_negative_return():
+    quote = QuoteSnapshot(
+        symbol="3008",
+        name="大立光",
+        sector="光學鏡頭",
+        is_etf=False,
+        price=2000.0,
+        market_cap=300_000_000_000.0,
+        ma5=2050.0,
+        ma20=2120.0,
+        ma60=2250.0,
+        rsi_14=38.0,
+        volatility_pct=30.0,
+    )
+    raw = RawFinancialMetrics(
+        eps=-2.0,
+        gross_margin=30.0,
+        pe_ratio=45.0,
+        revenue_yoy=-25.0,
+        revenue_qoq=-18.0,
+    )
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(18.0, "利空"))
+    pred = generate_prediction(quote, raw, metrics, decision)
+
+    assert pred.predicted_return_pct < -5.0
+    assert pred.predicted_return_pct >= -18.0
+    assert pred.direction == "看空"
+    assert pred.predicted_price is not None and pred.predicted_price < 2000.0
+
+
+def test_prediction_missing_price_and_empty_history_safe():
+    quote = QuoteSnapshot(
+        symbol="9999",
+        name="測試股",
+        sector="台股",
+        is_etf=False,
+        price=None,
+        price_history=[],
+    )
+    raw = RawFinancialMetrics()
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(50.0, "中立"))
+    pred = generate_prediction(quote, raw, metrics, decision)
+
+    assert pred.current_price is None
+    assert pred.predicted_price is None
+    assert pred.predicted_low is None
+    assert pred.predicted_high is None
+    assert pred.direction == "中性盤整"
+    assert len(pred.factors) == 4
+
+
+def test_prediction_fallback_technicals_computed_from_price_history():
+    history = [{"date": f"11/{i:02d}", "close": 100.0 + i * 1.2} for i in range(1, 25)]
+    quote = QuoteSnapshot(
+        symbol="2317",
+        name="鴻海",
+        sector="AI 伺服器與電子代工",
+        is_etf=False,
+        price=history[-1]["close"],
+        price_history=history,
+    )
+    raw = RawFinancialMetrics(eps=12.0, gross_margin=6.5, pe_ratio=14.0, revenue_yoy=18.0, revenue_qoq=6.0)
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(65.0, "利多"))
+    pred = generate_prediction(quote, raw, metrics, decision)
+
+    assert pred.ma5 is not None
+    assert pred.ma20 is not None
+    assert pred.ma5 > pred.ma20
+    assert pred.rsi_14 is not None and pred.rsi_14 > 50.0
+    assert pred.volatility_pct is not None
+
+
+class RankingMockMarketProvider:
+    async def resolve_symbol_meta(self, symbol: str) -> tuple[str, str, bool]:
+        return symbol, "台股", symbol.startswith("00")
+
+    async def fetch_market_and_financials(
+        self, symbol: str
+    ) -> tuple[QuoteSnapshot, RawFinancialMetrics]:
+        # Simulate diverse stocks:
+        # 2330: mega-cap super bullish
+        # 2317: large-cap moderately bullish
+        # 2454: large-cap bearish
+        # 9991: small junk stock (NT$5B market cap) with huge fake upside -> MUST be excluded!
+        # 0050: large ETF -> excluded when include_etf=False
+        is_etf = symbol.startswith("00")
+        if symbol == "9991":
+            return (
+                QuoteSnapshot(
+                    symbol="9991",
+                    name="小小投機股",
+                    sector="小型股",
+                    is_etf=False,
+                    price=12.5,
+                    market_cap=5_000_000_000.0,  # 50 億 (< 1000 億)
+                    market_cap_tier="中小型股 (<500億)",
+                    ma5=12.0,
+                    ma20=11.0,
+                    ma60=10.0,
+                    rsi_14=62.0,
+                ),
+                RawFinancialMetrics(eps=8.0, gross_margin=55.0, pe_ratio=8.0, revenue_yoy=45.0, revenue_qoq=20.0),
+            )
+        if symbol == "2454":
+            return (
+                QuoteSnapshot(
+                    symbol="2454",
+                    name="聯發科",
+                    sector="IC 設計",
+                    is_etf=False,
+                    price=1200.0,
+                    market_cap=2_100_000_000_000.0,
+                    market_cap_tier="超大型權值股 (≥1兆)",
+                    ma5=1230.0,
+                    ma20=1280.0,
+                    ma60=1320.0,
+                    rsi_14=35.0,
+                ),
+                RawFinancialMetrics(eps=25.0, gross_margin=40.0, pe_ratio=35.0, revenue_yoy=-15.0, revenue_qoq=-12.0),
+            )
+        if symbol == "2317":
+            return (
+                QuoteSnapshot(
+                    symbol="2317",
+                    name="鴻海",
+                    sector="AI 伺服器與電子代工",
+                    is_etf=False,
+                    price=210.0,
+                    market_cap=2_500_000_000_000.0,
+                    market_cap_tier="超大型權值股 (≥1兆)",
+                    ma5=206.0,
+                    ma20=200.0,
+                    ma60=195.0,
+                    rsi_14=58.0,
+                ),
+                RawFinancialMetrics(eps=13.0, gross_margin=6.8, pe_ratio=12.0, revenue_yoy=18.0, revenue_qoq=6.0),
+            )
+        if symbol == "0050":
+            return (
+                QuoteSnapshot(
+                    symbol="0050",
+                    name="元大台灣50",
+                    sector="市值型 ETF",
+                    is_etf=True,
+                    price=195.0,
+                    market_cap=450_000_000_000.0,
+                    market_cap_tier="指數型 ETF",
+                    ma5=193.0,
+                    ma20=188.0,
+                    ma60=182.0,
+                    rsi_14=60.0,
+                ),
+                RawFinancialMetrics(pe_ratio=15.0, revenue_yoy=24.0, revenue_qoq=7.0),
+            )
+        # Default large-cap bullish (including 2330 and other universe stocks)
+        cap = 26_000_000_000_000.0 if symbol == "2330" else 500_000_000_000.0
+        yoy = 35.0 if symbol == "2330" else 16.0
+        pe = 15.0 if symbol == "2330" else 16.0
+        return (
+            QuoteSnapshot(
+                symbol=symbol,
+                name="台積電" if symbol == "2330" else f"大型股{symbol}",
+                sector="半導體晶圓代工",
+                is_etf=is_etf,
+                price=1050.0,
+                market_cap=cap,
+                market_cap_tier="超大型權值股 (≥1兆)" if cap >= 1e12 else "大型藍籌股 (≥1000億)",
+                ma5=1030.0,
+                ma20=990.0,
+                ma60=940.0,
+                rsi_14=61.0,
+            ),
+            RawFinancialMetrics(eps=46.0, gross_margin=56.0, pe_ratio=pe, revenue_yoy=yoy, revenue_qoq=10.0),
+        )
+
+
+class RankingMockNewsProvider:
+    async def fetch_news_and_earnings(
+        self, symbol: str, name: str, is_etf: bool = False
+    ) -> tuple[list[NewsItem], EarningsBrief]:
+        sentiment = "利空" if symbol == "2454" else "利多"
+        score = -0.8 if symbol == "2454" else 0.75
+        return (
+            [
+                NewsItem(
+                    id=f"{symbol}-n1",
+                    symbol=symbol,
+                    title=f"{name}最新動態",
+                    source="鉅亨網",
+                    url=f"https://example.com/{symbol}",
+                    published_at="2026-12-06T08:00:00+00:00",
+                    sentiment=sentiment,  # type: ignore[arg-type]
+                    sentiment_score=score,
+                )
+            ],
+            EarningsBrief(headline=f"{symbol} 摘要", highlights=[], sources=["鉅亨網"]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_ranking_excludes_small_caps_and_sorts_by_upside(tmp_path: Path):
+    db = MonitorDatabase(db_path=tmp_path / "ranking_test.db")
+    pipeline = AnalysisPipeline(
+        db=db,
+        market_provider=RankingMockMarketProvider(),  # type: ignore[arg-type]
+        news_provider=RankingMockNewsProvider(),  # type: ignore[arg-type]
+    )
+    app = create_app(db=db, pipeline=pipeline, enable_scheduler=False)
+
+    # Analyze 5 symbols: 2330 (mega bullish), 2317 (large bullish), 2454 (large bearish), 9991 (small junk), 0050 (ETF)
+    for sym in ("2330", "2317", "2454", "9991", "0050"):
+        await pipeline.run(sym, trigger="manual")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Default: min_market_cap_billion=100 (1,000 億), bullish_only=True, include_etf=False
+        r = await client.get("/api/predictions/ranking")
+        assert r.status_code == 200
+        body = r.json()
+        syms = [item["symbol"] for item in body["items"]]
+
+        assert "9991" not in syms  # Small junk stock strictly excluded!
+        assert "0050" not in syms  # ETF excluded by default!
+        assert "2454" not in syms  # Bearish stock excluded when bullish_only=True!
+        assert "2330" in syms and "2317" in syms
+        assert body["excluded_small_cap_count"] == 1
+        assert "1,000 億" in body["filter_note"]
+
+        # Strictly sorted descending by predicted_return_pct
+        returns = [item["predicted_return_pct"] for item in body["items"]]
+        assert returns == sorted(returns, reverse=True)
+        assert all(ret > 0 for ret in returns)
+
+        # include_etf=True includes 0050
+        r_etf = await client.get("/api/predictions/ranking?include_etf=true")
+        assert "0050" in [item["symbol"] for item in r_etf.json()["items"]]
+
+        # bullish_only=False includes bearish 2454
+        r_all = await client.get("/api/predictions/ranking?bullish_only=false")
+        assert "2454" in [item["symbol"] for item in r_all.json()["items"]]
+
+        # min_market_cap_billion=1000 displays "1.0 兆"
+        r_trillion = await client.get("/api/predictions/ranking?min_market_cap_billion=1000")
+        assert "1.0 兆" in r_trillion.json()["filter_note"]
+
+
+@pytest.mark.asyncio
+async def test_scan_large_caps_populates_universe_without_polluting_watchlist(tmp_path: Path):
+    db = MonitorDatabase(db_path=tmp_path / "universe_test.db")
+    pipeline = AnalysisPipeline(
+        db=db,
+        market_provider=RankingMockMarketProvider(),  # type: ignore[arg-type]
+        news_provider=RankingMockNewsProvider(),  # type: ignore[arg-type]
+    )
+    app = create_app(db=db, pipeline=pipeline, enable_scheduler=False)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_scan = await client.post("/api/predictions/scan-large-caps")
+        assert r_scan.status_code == 200
+        body = r_scan.json()
+        assert body["universe_size"] == len(LARGE_CAP_UNIVERSE)
+        assert body["universe_scanned_count"] == len(LARGE_CAP_UNIVERSE)
+        assert len(body["items"]) >= 10
+
+        # Watchlist must remain the 5 default symbols (not polluted by the 20-stock universe scan)
+        r_wl = await client.get("/api/watchlist")
+        assert [item["symbol"] for item in r_wl.json()] == ["2330", "2454", "3008", "0050", "00631L"]
+
+
+@pytest.mark.asyncio
+async def test_remove_large_cap_from_watchlist_preserves_ranking_cache(tmp_path: Path):
+    db = MonitorDatabase(db_path=tmp_path / "remove_preserve.db")
+    pipeline = AnalysisPipeline(
+        db=db,
+        market_provider=RankingMockMarketProvider(),  # type: ignore[arg-type]
+        news_provider=RankingMockNewsProvider(),  # type: ignore[arg-type]
+    )
+    app = create_app(db=db, pipeline=pipeline, enable_scheduler=False)
+
+    await pipeline.run("2330", trigger="manual")
+    await pipeline.run("9991", trigger="manual")
+    db.add_symbol("9991", name="小小投機股", sector="小型股", is_etf=False)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Remove 2330 (in LARGE_CAP_UNIVERSE) from personal watchlist
+        r_del = await client.delete("/api/watchlist/2330")
+        assert r_del.status_code == 200
+
+        # 2330 must remain in large-cap ranking with in_watchlist=False
+        r_rank = await client.get("/api/predictions/ranking")
+        assert r_rank.status_code == 200
+        items = {it["symbol"]: it for it in r_rank.json()["items"]}
+        assert "2330" in items
+        assert items["2330"]["in_watchlist"] is False
+
+        # Removing non-universe small-cap 9991 cleans up its cache too
+        r_del_small = await client.delete("/api/watchlist/9991")
+        assert r_del_small.status_code == 200
+        assert db.get_report("9991") is None
+
+
+@pytest.mark.asyncio
+async def test_ranking_excludes_missing_price_and_sell_action_value_traps(tmp_path: Path):
+    from app.models import (
+        DecisionOutput,
+        EvidenceItem,
+        StockAnalysisReport,
+        StockPrediction,
+    )
+
+    db = MonitorDatabase(db_path=tmp_path / "quality_filter.db")
+    app = create_app(db=db, enable_scheduler=False)
+
+    dummy_evidences = [
+        EvidenceItem(rank=1, category="基本面", title="t1", detail="d1", impact="中性"),
+        EvidenceItem(rank=2, category="情緒面", title="t2", detail="d2", impact="中性"),
+        EvidenceItem(rank=3, category="估值與動能", title="t3", detail="d3", impact="中性"),
+    ]
+
+    # Stock 1: large cap but price=None (offline/failed quote) -> must be excluded
+    no_price_report = StockAnalysisReport(
+        symbol="2330",
+        generated_at="2026-12-06T12:00:00+00:00",
+        trigger="manual",
+        quote=QuoteSnapshot(
+            symbol="2330",
+            name="台積電",
+            sector="半導體",
+            is_etf=False,
+            price=None,
+            market_cap=26_000_000_000_000.0,
+            market_cap_tier="超大型權值股 (≥1兆)",
+        ),
+        raw_metrics=RawFinancialMetrics(),
+        financial_health=[],
+        earnings_brief=EarningsBrief(headline="", highlights=[], sources=[]),
+        news=[],
+        sentiment_summary={"overall_label": "利多", "score_0_100": 75.0},
+        decision=DecisionOutput(
+            action="分批建倉",
+            composite_score=65.0,
+            fundamental_score=60.0,
+            sentiment_score=75.0,
+            summary="ok",
+            evidences=dummy_evidences,
+        ),
+        prediction=StockPrediction(
+            horizon_days=30,
+            current_price=None,
+            predicted_price=None,
+            predicted_low=None,
+            predicted_high=None,
+            predicted_return_pct=4.5,
+            direction="偏多震盪",
+            confidence=60.0,
+            trend_signal="中性",
+            factors=[],
+            rationale="test",
+        ),
+        pipeline_steps=[],
+    )
+    db.save_report(no_price_report)
+
+    # Stock 2: large cap value trap with action="減碼" despite positive predicted_return_pct -> excluded when bullish_only=True
+    value_trap_report = StockAnalysisReport(
+        symbol="2317",
+        generated_at="2026-12-06T12:00:00+00:00",
+        trigger="manual",
+        quote=QuoteSnapshot(
+            symbol="2317",
+            name="鴻海",
+            sector="代工",
+            is_etf=False,
+            price=200.0,
+            market_cap=2_500_000_000_000.0,
+            market_cap_tier="超大型權值股 (≥1兆)",
+        ),
+        raw_metrics=RawFinancialMetrics(),
+        financial_health=[],
+        earnings_brief=EarningsBrief(headline="", highlights=[], sources=[]),
+        news=[],
+        sentiment_summary={"overall_label": "利空", "score_0_100": 25.0},
+        decision=DecisionOutput(
+            action="減碼",
+            composite_score=38.0,
+            fundamental_score=46.0,
+            sentiment_score=25.0,
+            summary="weak",
+            evidences=dummy_evidences,
+        ),
+        prediction=StockPrediction(
+            horizon_days=30,
+            current_price=200.0,
+            predicted_price=208.0,
+            predicted_low=195.0,
+            predicted_high=220.0,
+            predicted_return_pct=4.0,
+            direction="偏多震盪",
+            confidence=55.0,
+            trend_signal="反彈",
+            factors=[],
+            rationale="test",
+        ),
+        pipeline_steps=[],
+    )
+    db.save_report(value_trap_report)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.get("/api/predictions/ranking?bullish_only=true")
+        assert r.status_code == 200
+        assert r.json()["items"] == []
+
+        # When bullish_only=false, 2317 (valid price) appears, while 2330 (price=None) is still excluded
+        r_all = await client.get("/api/predictions/ranking?bullish_only=false")
+        assert [it["symbol"] for it in r_all.json()["items"]] == ["2317"]
+
+
+def test_list_watchlist_hydrates_legacy_cache_without_prediction(tmp_path: Path):
+    import json
+
+    db = MonitorDatabase(db_path=tmp_path / "legacy_wl.db")
+    quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=1000.0,
+        market_cap=None,
+    )
+    raw = RawFinancialMetrics(eps=42.0, gross_margin=55.0, pe_ratio=18.0, revenue_yoy=20.0, revenue_qoq=6.0)
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(70.0, "利多"))
+
+    from app.models import StockAnalysisReport
+
+    report = StockAnalysisReport(
+        symbol="2330",
+        generated_at="2026-12-06T12:00:00+00:00",
+        trigger="manual",
+        quote=quote,
+        raw_metrics=raw,
+        financial_health=metrics,
+        earnings_brief=EarningsBrief(headline="h", highlights=[], sources=[]),
+        news=[],
+        sentiment_summary=_make_sentiment(70.0, "利多"),
+        decision=decision,
+        prediction=None,
+        pipeline_steps=[],
+    )
+    # Write legacy JSON with prediction=None and market_cap=None directly
+    legacy_payload = json.dumps(report.model_dump())
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO analysis_cache (symbol, report_json, updated_at) VALUES (?, ?, ?)",
+            ("2330", legacy_payload, report.generated_at),
+        )
+
+    items = {it.symbol: it for it in db.list_watchlist()}
+    assert items["2330"].predicted_return_pct is not None
+    assert items["2330"].predicted_price is not None
+    assert items["2330"].market_cap is not None and items["2330"].market_cap >= 1e12
+
+
+def test_yfinance_zero_gross_margin_sentinel_ignored_for_banks(monkeypatch):
+    import pandas as pd
+    from app.providers.market_data import MarketDataProvider
+
+    class FakeBankTicker:
+        def __init__(self, _sym: str) -> None:
+            self.info = {
+                "shortName": "Mega Financial",
+                "marketCap": 700_000_000_000.0,
+                "trailingPE": 17.5,
+                "trailingEps": 2.36,
+                "grossMargins": 0.0,  # Yahoo Finance placeholder for banks
+                "revenueGrowth": 0.097,
+            }
+            self.quarterly_income_stmt = pd.DataFrame()
+
+        def history(self, **_kwargs):
+            idx = pd.date_range("2026-10-01", periods=30, freq="B")
+            return pd.DataFrame(
+                {"Close": [47.0 + i * 0.02 for i in range(30)], "High": [48.0] * 30, "Low": [46.0] * 30, "Volume": [20000] * 30},
+                index=idx,
+            )
+
+    monkeypatch.setattr("app.providers.market_data.yf.Ticker", FakeBankTicker)
+    provider = MarketDataProvider()
+    res = provider._fetch_yfinance_sync("2886", is_etf=False)
+    assert res["ok"] is True
+    assert res["gross_margin"] is None  # 0.0 sentinel must be treated as missing, not 0.00%
+    assert res["eps"] == 2.36
+
+
+def test_quick_trade_advice_long_neutral_short_sizing():
+    from app.engine.decision import build_quick_trade_advice
+
+    strong_long = build_quick_trade_advice(
+        action="強力買進",
+        predicted_return_pct=11.2,
+        confidence=82.0,
+        price=1000.0,
+        predicted_price=1112.0,
+        predicted_low=940.0,
+        predicted_high=1180.0,
+    )
+    assert strong_long.stance == "積極做多"
+    assert strong_long.direction_type == "long"
+    assert "15%~20%" in strong_long.allocation_label
+    assert strong_long.stop_loss_price is not None and strong_long.stop_loss_price < 1000.0
+    assert strong_long.take_profit_price == 1112.0
+
+    short_case = build_quick_trade_advice(
+        action="清倉",
+        predicted_return_pct=-8.5,
+        confidence=76.0,
+        price=500.0,
+        predicted_price=457.5,
+        predicted_low=430.0,
+        predicted_high=530.0,
+    )
+    assert short_case.stance == "偏空做空"
+    assert short_case.direction_type == "short"
+    assert "做空 5%~10%" in short_case.allocation_label
+    assert short_case.stop_loss_price is not None and short_case.stop_loss_price > 500.0
+    assert short_case.take_profit_price == 457.5
+
+    neutral_case = build_quick_trade_advice(
+        action="觀望",
+        predicted_return_pct=0.8,
+        confidence=60.0,
+        price=100.0,
+        predicted_price=100.8,
+        predicted_low=95.0,
+        predicted_high=105.0,
+    )
+    assert neutral_case.stance == "觀望為主"
+    assert neutral_case.direction_type == "neutral"
+    assert "0%~3%" in neutral_case.allocation_label
