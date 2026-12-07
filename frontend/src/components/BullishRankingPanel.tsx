@@ -284,7 +284,7 @@ export function BullishRankingPanel({
                   <th>大型權值標的</th>
                   <th>市值規模</th>
                   <th>現價 / 日漲跌</th>
-                  <th style={{ minWidth: 132 }}>預估 30 日漲幅</th>
+                  <th style={{ minWidth: 146 }}>預估漲幅 (30日/近期/明日)</th>
                   <th>目標價與區間</th>
                   <th>信心度 / 建議</th>
                   <th className="rk-col-advice">快速總結建議（倉位／進出場）</th>
@@ -361,6 +361,44 @@ export function BullishRankingPanel({
                             }}
                           />
                         </div>
+                        {(item.tomorrow_return_pct != null || item.short_term_return_pct != null) && (
+                          <div className="rk-sub-horizons">
+                            {item.tomorrow_return_pct != null && (
+                              <span>
+                                明日{" "}
+                                <strong
+                                  className={
+                                    item.tomorrow_return_pct > 0
+                                      ? "text-up"
+                                      : item.tomorrow_return_pct < 0
+                                      ? "text-down"
+                                      : "text-neutral"
+                                  }
+                                >
+                                  {item.tomorrow_return_pct > 0 ? "+" : ""}
+                                  {item.tomorrow_return_pct.toFixed(2)}%
+                                </strong>
+                              </span>
+                            )}
+                            {item.short_term_return_pct != null && (
+                              <span>
+                                近5日{" "}
+                                <strong
+                                  className={
+                                    item.short_term_return_pct > 0
+                                      ? "text-up"
+                                      : item.short_term_return_pct < 0
+                                      ? "text-down"
+                                      : "text-neutral"
+                                  }
+                                >
+                                  {item.short_term_return_pct > 0 ? "+" : ""}
+                                  {item.short_term_return_pct.toFixed(2)}%
+                                </strong>
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td>
                         <div style={{ fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
@@ -550,6 +588,47 @@ export function BullishRankingPanel({
                       }}
                     />
                   </div>
+
+                  {(item.tomorrow_return_pct != null || item.short_term_return_pct != null) && (
+                    <div className="rmc-sub-horizons">
+                      {item.tomorrow_return_pct != null && (
+                        <span className="rmc-horizon-pill">
+                          明日預測{" "}
+                          <strong
+                            className={
+                              item.tomorrow_return_pct > 0
+                                ? "text-up"
+                                : item.tomorrow_return_pct < 0
+                                ? "text-down"
+                                : "text-neutral"
+                            }
+                          >
+                            {item.tomorrow_return_pct > 0 ? "+" : ""}
+                            {item.tomorrow_return_pct.toFixed(2)}%
+                          </strong>
+                          {item.tomorrow_price != null && ` (${item.tomorrow_price.toFixed(1)})`}
+                        </span>
+                      )}
+                      {item.short_term_return_pct != null && (
+                        <span className="rmc-horizon-pill">
+                          近期5日{" "}
+                          <strong
+                            className={
+                              item.short_term_return_pct > 0
+                                ? "text-up"
+                                : item.short_term_return_pct < 0
+                                ? "text-down"
+                                : "text-neutral"
+                            }
+                          >
+                            {item.short_term_return_pct > 0 ? "+" : ""}
+                            {item.short_term_return_pct.toFixed(2)}%
+                          </strong>
+                          {item.short_term_price != null && ` (${item.short_term_price.toFixed(1)})`}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {item.quick_advice && (
                     <div className={`rmc-advice-box advice-box-${item.quick_advice.direction_type}`}>

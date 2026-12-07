@@ -5,6 +5,7 @@ import math
 from app.config import get_benchmarks_for_symbol
 from app.models import (
     DecisionOutput,
+    HorizonForecast,
     MetricAnalysis,
     PredictionDirection,
     PredictionFactor,
@@ -26,16 +27,43 @@ def _signal_from_contrib(contrib: float) -> str:
     return "中性"
 
 
-def _direction_from_return(ret_pct: float) -> PredictionDirection:
-    if ret_pct >= 5.0:
+def _direction_from_return(
+    ret_pct: float,
+    bull_thresh: float = 5.0,
+    mild_bull_thresh: float = 1.5,
+) -> PredictionDirection:
+    if ret_pct >= bull_thresh:
         return "看多"
-    if ret_pct >= 1.5:
+    if ret_pct >= mild_bull_thresh:
         return "偏多震盪"
-    if ret_pct > -1.5:
+    if ret_pct > -mild_bull_thresh:
         return "中性盤整"
-    if ret_pct > -5.0:
+    if ret_pct > -bull_thresh:
         return "偏空修正"
     return "看空"
+
+
+def _compute_price_band(
+    price: float | None,
+    ret_pct: float,
+    vol_pct: float | None,
+    days: int,
+    default_sigma: float,
+    min_band: float,
+    max_band: float,
+) -> tuple[float | None, float | None, float | None]:
+    if price is None:
+        return None, None, None
+    target = round(price * (1.0 + ret_pct / 100.0), 2)
+    sigma = (
+        (vol_pct / 100.0) * math.sqrt(days / 252.0)
+        if (vol_pct is not None and vol_pct > 0)
+        else default_sigma
+    )
+    half_band = _clamp(sigma * 0.75, min_band, max_band)
+    low = round(max(0.01, target * (1.0 - half_band)), 2)
+    high = round(target * (1.0 + half_band), 2)
+    return target, low, high
 
 
 def _extract_fallback_technicals(
@@ -277,6 +305,71 @@ def generate_prediction(
         f"預估漲跌幅 {sign}{predicted_return_pct:.2f}%{target_clause}，模型信心度 {confidence:.0f}%。"
     )
 
+    # ── Tomorrow (1D) & Short-Term (5D) Forecasts ──
+    # 1D is driven primarily by technical momentum, 24h news sentiment, and short-term drift
+    daily_drift = 0.0
+    if quote.change_percent is not None:
+        if rsi_14 is not None and rsi_14 >= 75.0 and quote.change_percent > 0:
+            daily_drift = -_clamp(quote.change_percent * 0.08, 0.0, 0.45)
+        elif rsi_14 is not None and rsi_14 <= 28.0 and quote.change_percent < 0:
+            daily_drift = _clamp(abs(quote.change_percent) * 0.08, 0.0, 0.45)
+        else:
+            daily_drift = _clamp(quote.change_percent * 0.12, -0.6, 0.6)
+
+    raw_1d = tech_contrib * 0.16 + sent_contrib * 0.24 + fund_contrib * 0.05 + daily_drift
+    ret_1d = round(_clamp(raw_1d, -3.5, 3.8), 2)
+    dir_1d = _direction_from_return(ret_1d, bull_thresh=1.2, mild_bull_thresh=0.35)
+    p_1d, lo_1d, hi_1d = _compute_price_band(
+        price, ret_1d, vol_pct, days=1, default_sigma=0.015, min_band=0.008, max_band=0.045
+    )
+    conf_1d = round(_clamp(confidence - 6.0, 30.0, 88.0), 1)
+    s_1d = "+" if ret_1d >= 0 else ""
+    tomorrow_forecast = HorizonForecast(
+        key="tomorrow",
+        label="明日預測（次一交易日）",
+        horizon_days=1,
+        predicted_price=p_1d,
+        predicted_low=lo_1d,
+        predicted_high=hi_1d,
+        predicted_return_pct=ret_1d,
+        direction=dir_1d,
+        confidence=conf_1d,
+        summary=(
+            f"依短線量價動能與過去 24 小時新聞情緒推估，次一交易日偏向「{dir_1d}」"
+            f"（預估 {s_1d}{ret_1d:.2f}%）。"
+        ),
+    )
+
+    # 5D (near-term / 1-week) blends technical trend, sentiment, and near-term fundamentals
+    raw_5d = (
+        tech_contrib * 0.48
+        + sent_contrib * 0.55
+        + fund_contrib * 0.24
+        + val_contrib * 0.18
+    )
+    ret_5d = round(_clamp(raw_5d, -8.5, 9.5), 2)
+    dir_5d = _direction_from_return(ret_5d, bull_thresh=2.8, mild_bull_thresh=0.8)
+    p_5d, lo_5d, hi_5d = _compute_price_band(
+        price, ret_5d, vol_pct, days=5, default_sigma=0.032, min_band=0.018, max_band=0.08
+    )
+    conf_5d = round(_clamp(confidence - 3.0, 32.0, 90.0), 1)
+    s_5d = "+" if ret_5d >= 0 else ""
+    short_term_forecast = HorizonForecast(
+        key="short_term",
+        label="近期預測（未來 5 交易日）",
+        horizon_days=5,
+        predicted_price=p_5d,
+        predicted_low=lo_5d,
+        predicted_high=hi_5d,
+        predicted_return_pct=ret_5d,
+        direction=dir_5d,
+        confidence=conf_5d,
+        summary=(
+            f"結合均線趨勢（{trend_signal}）與近期消息面催化，未來一週（5 交易日）偏向「{dir_5d}」"
+            f"（預估 {s_5d}{ret_5d:.2f}%）。"
+        ),
+    )
+
     return StockPrediction(
         horizon_days=horizon_days,
         current_price=price,
@@ -292,6 +385,8 @@ def generate_prediction(
         ma20=ma20,
         ma60=ma60,
         volatility_pct=vol_pct,
+        tomorrow=tomorrow_forecast,
+        short_term=short_term_forecast,
         factors=factors,
         rationale=rationale,
     )

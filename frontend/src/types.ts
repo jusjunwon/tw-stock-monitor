@@ -143,6 +143,19 @@ export interface PredictionFactor {
   detail: string;
 }
 
+export interface HorizonForecast {
+  key: "tomorrow" | "short_term" | "medium_term";
+  label: string;
+  horizon_days: number;
+  predicted_price: number | null;
+  predicted_low: number | null;
+  predicted_high: number | null;
+  predicted_return_pct: number;
+  direction: PredictionDirection;
+  confidence: number;
+  summary: string;
+}
+
 export interface StockPrediction {
   horizon_days: number;
   current_price: number | null;
@@ -158,6 +171,8 @@ export interface StockPrediction {
   ma20: number | null;
   ma60: number | null;
   volatility_pct: number | null;
+  tomorrow?: HorizonForecast | null;
+  short_term?: HorizonForecast | null;
   factors: PredictionFactor[];
   rationale: string;
   disclaimer: string;
@@ -187,6 +202,10 @@ export interface RankedStockPrediction {
   predicted_low: number | null;
   predicted_high: number | null;
   predicted_return_pct: number;
+  tomorrow_return_pct?: number | null;
+  tomorrow_price?: number | null;
+  short_term_return_pct?: number | null;
+  short_term_price?: number | null;
   direction: PredictionDirection;
   confidence: number;
   action: DecisionAction;

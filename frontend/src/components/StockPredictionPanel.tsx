@@ -1,11 +1,14 @@
-import { Activity, AlertTriangle, BarChart3, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
-import type { PredictionDirection, StockPrediction } from "../types";
+import { useState } from "react";
+import { Activity, AlertTriangle, BarChart3, Clock, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
+import type { HorizonForecast, PredictionDirection, StockPrediction } from "../types";
 
 interface Props {
   symbol: string;
   name: string;
   prediction: StockPrediction;
 }
+
+type HorizonKey = "tomorrow" | "short_term" | "medium_term";
 
 function directionBadgeStyle(dir: PredictionDirection): { bg: string; color: string; border: string } {
   switch (dir) {
@@ -22,11 +25,40 @@ function directionBadgeStyle(dir: PredictionDirection): { bg: string; color: str
   }
 }
 
+function retColorClass(ret: number): string {
+  if (ret > 0) return "text-up";
+  if (ret < 0) return "text-down";
+  return "text-neutral";
+}
+
 export function StockPredictionPanel({ symbol, name, prediction }: Props) {
-  const isPositive = prediction.predicted_return_pct > 0;
-  const isNegative = prediction.predicted_return_pct < 0;
-  const retClass = isPositive ? "text-up" : isNegative ? "text-down" : "text-neutral";
-  const dirStyle = directionBadgeStyle(prediction.direction);
+  const [activeKey, setActiveKey] = useState<HorizonKey>("tomorrow");
+
+  const mediumHorizon: HorizonForecast = {
+    key: "medium_term",
+    label: `中期預測（未來 ${prediction.horizon_days} 交易日）`,
+    horizon_days: prediction.horizon_days,
+    predicted_price: prediction.predicted_price,
+    predicted_low: prediction.predicted_low,
+    predicted_high: prediction.predicted_high,
+    predicted_return_pct: prediction.predicted_return_pct,
+    direction: prediction.direction,
+    confidence: prediction.confidence,
+    summary: prediction.rationale,
+  };
+
+  const horizons: HorizonForecast[] = [
+    ...(prediction.tomorrow ? [prediction.tomorrow] : []),
+    ...(prediction.short_term ? [prediction.short_term] : []),
+    mediumHorizon,
+  ];
+
+  const active = horizons.find((h) => h.key === activeKey) ?? mediumHorizon;
+
+  const isPositive = active.predicted_return_pct > 0;
+  const isNegative = active.predicted_return_pct < 0;
+  const retClass = retColorClass(active.predicted_return_pct);
+  const dirStyle = directionBadgeStyle(active.direction);
 
   // Compute visual marker positions along [minPrice, maxPrice]
   let rangeMarkers: {
@@ -40,20 +72,20 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
 
   if (
     prediction.current_price !== null &&
-    prediction.predicted_price !== null &&
-    prediction.predicted_low !== null &&
-    prediction.predicted_high !== null
+    active.predicted_price !== null &&
+    active.predicted_low !== null &&
+    active.predicted_high !== null
   ) {
-    const minVal = Math.min(prediction.predicted_low, prediction.current_price);
-    const maxVal = Math.max(prediction.predicted_high, prediction.current_price);
+    const minVal = Math.min(active.predicted_low, prediction.current_price);
+    const maxVal = Math.max(active.predicted_high, prediction.current_price);
     const span = Math.max(maxVal - minVal, 0.01);
     rangeMarkers = {
       minVal,
       maxVal,
-      lowPct: ((prediction.predicted_low - minVal) / span) * 100,
-      highPct: ((prediction.predicted_high - minVal) / span) * 100,
+      lowPct: ((active.predicted_low - minVal) / span) * 100,
+      highPct: ((active.predicted_high - minVal) / span) * 100,
       currentPct: ((prediction.current_price - minVal) / span) * 100,
-      targetPct: ((prediction.predicted_price - minVal) / span) * 100,
+      targetPct: ((active.predicted_price - minVal) / span) * 100,
     };
   }
 
@@ -62,7 +94,7 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
       <div className="panel-header">
         <h2 className="panel-title">
           <Sparkles size={16} color="#f87171" />
-          個股未來 {prediction.horizon_days} 個交易日股價預測（{symbol} {name}）
+          個股多週期股價預測：明日 / 近期 / 30日（{symbol} {name}）
         </h2>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <span className="badge badge-accent">0 Token 多因子量化預測</span>
@@ -75,9 +107,60 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
               fontWeight: 700,
             }}
           >
-            {prediction.direction}
+            {active.direction}
           </span>
         </div>
+      </div>
+
+      {/* Multi-Horizon Summary Strip (明日 / 近期 5D / 中期 30D) */}
+      <div className="horizon-strip" role="tablist" aria-label="預測週期切換">
+        {horizons.map((h) => {
+          const isActive = h.key === active.key;
+          const hDirStyle = directionBadgeStyle(h.direction);
+          return (
+            <button
+              key={h.key}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`horizon-card ${isActive ? "active" : ""}`}
+              onClick={() => setActiveKey(h.key)}
+            >
+              <div className="horizon-card-top">
+                <span className="horizon-card-label">
+                  <Clock size={12} aria-hidden="true" />
+                  {h.label}
+                </span>
+                <span
+                  className="badge"
+                  style={{
+                    background: hDirStyle.bg,
+                    color: hDirStyle.color,
+                    border: hDirStyle.border,
+                    fontSize: 10,
+                    padding: "2px 6px",
+                  }}
+                >
+                  {h.direction}
+                </span>
+              </div>
+              <div className="horizon-card-metrics">
+                <strong className={`horizon-card-ret ${retColorClass(h.predicted_return_pct)}`}>
+                  {h.predicted_return_pct > 0 ? "+" : ""}
+                  {h.predicted_return_pct.toFixed(2)}%
+                </strong>
+                <span className="horizon-card-price">
+                  目標 {h.predicted_price !== null ? `${h.predicted_price.toFixed(1)} 元` : "N/A"}
+                </span>
+              </div>
+              {h.predicted_low !== null && h.predicted_high !== null && (
+                <div className="horizon-card-range">
+                  區間 {h.predicted_low.toFixed(1)} ~ {h.predicted_high.toFixed(1)} · 信心 {h.confidence.toFixed(0)}%
+                </div>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       <div className="prediction-grid">
@@ -85,7 +168,9 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
         <div className="prediction-hero">
           <div className="prediction-return-row">
             <div>
-              <div className="prediction-kicker">預估 {prediction.horizon_days} 日漲跌幅</div>
+              <div className="prediction-kicker">
+                {active.label} — 預估漲跌幅
+              </div>
               <div className={`prediction-return-value ${retClass}`}>
                 {isPositive ? (
                   <TrendingUp size={26} />
@@ -95,8 +180,8 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
                   <Activity size={26} />
                 )}
                 <span>
-                  {prediction.predicted_return_pct > 0 ? "+" : ""}
-                  {prediction.predicted_return_pct.toFixed(2)}%
+                  {active.predicted_return_pct > 0 ? "+" : ""}
+                  {active.predicted_return_pct.toFixed(2)}%
                 </span>
               </div>
             </div>
@@ -104,8 +189,8 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
             <div style={{ textAlign: "right" }}>
               <div className="prediction-kicker">預估目標價</div>
               <div className="prediction-target-price">
-                {prediction.predicted_price !== null
-                  ? `${prediction.predicted_price.toFixed(2)} 元`
+                {active.predicted_price !== null
+                  ? `${active.predicted_price.toFixed(2)} 元`
                   : "N/A"}
               </div>
               {prediction.current_price !== null && (
@@ -117,15 +202,15 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
           </div>
 
           {rangeMarkers &&
-            prediction.predicted_low !== null &&
-            prediction.predicted_high !== null &&
+            active.predicted_low !== null &&
+            active.predicted_high !== null &&
             prediction.current_price !== null &&
-            prediction.predicted_price !== null && (
+            active.predicted_price !== null && (
               <div className="price-range-box">
                 <div className="price-range-labels">
-                  <span>保守下緣 {prediction.predicted_low.toFixed(1)}</span>
-                  <span>目標中樞 {prediction.predicted_price.toFixed(1)}</span>
-                  <span>樂觀上緣 {prediction.predicted_high.toFixed(1)}</span>
+                  <span>保守下緣 {active.predicted_low.toFixed(1)}</span>
+                  <span>目標中樞 {active.predicted_price.toFixed(1)}</span>
+                  <span>樂觀上緣 {active.predicted_high.toFixed(1)}</span>
                 </div>
                 <div className="price-range-track">
                   <div
@@ -134,7 +219,7 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
                       left: `${rangeMarkers.lowPct}%`,
                       width: `${Math.max(4, rangeMarkers.highPct - rangeMarkers.lowPct)}%`,
                     }}
-                    title={`預測區間 ${prediction.predicted_low.toFixed(1)} ~ ${prediction.predicted_high.toFixed(1)}`}
+                    title={`預測區間 ${active.predicted_low.toFixed(1)} ~ ${active.predicted_high.toFixed(1)}`}
                   />
                   <div
                     className="price-range-fill"
@@ -157,7 +242,7 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
                   <span
                     className="price-range-dot target"
                     style={{ left: `${rangeMarkers.targetPct}%` }}
-                    title={`目標價 ${prediction.predicted_price.toFixed(2)}`}
+                    title={`目標價 ${active.predicted_price.toFixed(2)}`}
                   />
                 </div>
                 <div className="price-range-legend">
@@ -170,14 +255,14 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
 
           <div className="confidence-row">
             <div className="score-bar-label">
-              <span>模型預測信心度</span>
-              <strong>{prediction.confidence.toFixed(1)}%</strong>
+              <span>{active.horizon_days === 1 ? "明日" : active.horizon_days === 5 ? "近期 5 日" : "30 日"}模型預測信心度</span>
+              <strong>{active.confidence.toFixed(1)}%</strong>
             </div>
             <div className="progress-track">
               <div
                 className="progress-fill"
                 style={{
-                  width: `${Math.min(100, Math.max(0, prediction.confidence))}%`,
+                  width: `${Math.min(100, Math.max(0, active.confidence))}%`,
                   background: "linear-gradient(90deg, #38bdf8, #818cf8)",
                 }}
               />
@@ -209,7 +294,7 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
             </div>
           </div>
 
-          <p className="prediction-rationale">{prediction.rationale}</p>
+          <p className="prediction-rationale">{active.summary}</p>
         </div>
 
         {/* Right Factor Attribution */}
@@ -221,12 +306,7 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
 
           <div className="factors-list">
             {prediction.factors.map((f) => {
-              const cls =
-                f.contribution_pct > 0
-                  ? "text-up"
-                  : f.contribution_pct < 0
-                  ? "text-down"
-                  : "text-neutral";
+              const cls = retColorClass(f.contribution_pct);
               const barWidth = Math.min(100, (Math.abs(f.contribution_pct) / 9.0) * 100);
               return (
                 <div key={f.name} className="factor-card">

@@ -1381,6 +1381,116 @@ a:hover {
   border-color: rgba(56, 189, 248, 0.3);
 }
 
+.horizon-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 768px) {
+  .horizon-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
+.horizon-card {
+  text-align: left;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-primary);
+  transition: var(--transition-fast);
+}
+
+.horizon-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.horizon-card.active {
+  border-color: var(--accent);
+  background: linear-gradient(145deg, rgba(14, 165, 233, 0.16), rgba(30, 41, 59, 0.95));
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.horizon-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.horizon-card-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.horizon-card.active .horizon-card-label {
+  color: #7dd3fc;
+}
+
+.horizon-card-metrics {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.horizon-card-ret {
+  font-size: 20px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.horizon-card-price {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.horizon-card-range {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.rk-sub-horizons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.rmc-sub-horizons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rmc-horizon-pill {
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-variant-numeric: tabular-nums;
+}
+
 .prediction-grid {
   display: grid;
   grid-template-columns: minmax(290px, 1.05fr) minmax(300px, 1fr);

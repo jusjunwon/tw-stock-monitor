@@ -267,7 +267,11 @@ class MonitorDatabase:
             report.quote.market_cap_tier = classify_market_cap_tier(
                 report.quote.market_cap, is_etf=report.quote.is_etf
             )
-        if report.prediction is None:
+        if (
+            report.prediction is None
+            or report.prediction.tomorrow is None
+            or report.prediction.short_term is None
+        ):
             report.prediction = generate_prediction(
                 report.quote,
                 report.raw_metrics,

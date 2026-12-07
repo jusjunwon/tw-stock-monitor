@@ -608,3 +608,37 @@ def test_quick_trade_advice_long_neutral_short_sizing():
     assert neutral_case.stance == "觀望為主"
     assert neutral_case.direction_type == "neutral"
     assert "0%~3%" in neutral_case.allocation_label
+
+
+def test_prediction_includes_tomorrow_and_short_term_horizons():
+    quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=1000.0,
+        change_percent=1.8,
+        ma5=990.0,
+        ma20=960.0,
+        ma60=920.0,
+        rsi_14=62.0,
+        volatility_pct=28.0,
+    )
+    raw = RawFinancialMetrics(eps=45.0, gross_margin=56.0, pe_ratio=19.0, revenue_yoy=25.0, revenue_qoq=8.0)
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(72.0, "利多"))
+    pred = generate_prediction(quote, raw, metrics, decision)
+
+    assert pred.tomorrow is not None
+    assert pred.tomorrow.horizon_days == 1
+    assert -3.5 <= pred.tomorrow.predicted_return_pct <= 3.8
+    assert pred.tomorrow.predicted_price is not None
+    assert pred.tomorrow.predicted_low is not None and pred.tomorrow.predicted_high is not None
+    assert pred.tomorrow.predicted_low < pred.tomorrow.predicted_price < pred.tomorrow.predicted_high
+
+    assert pred.short_term is not None
+    assert pred.short_term.horizon_days == 5
+    assert -8.5 <= pred.short_term.predicted_return_pct <= 9.5
+    assert pred.short_term.predicted_price is not None
+    assert pred.short_term.predicted_low is not None and pred.short_term.predicted_high is not None
+    assert pred.short_term.predicted_low < pred.short_term.predicted_price < pred.short_term.predicted_high

@@ -144,6 +144,19 @@ class PredictionFactor(BaseModel):
     detail: str
 
 
+class HorizonForecast(BaseModel):
+    key: Literal["tomorrow", "short_term", "medium_term"]
+    label: str
+    horizon_days: int
+    predicted_price: float | None = None
+    predicted_low: float | None = None
+    predicted_high: float | None = None
+    predicted_return_pct: float
+    direction: PredictionDirection
+    confidence: float = Field(..., ge=0.0, le=100.0)
+    summary: str
+
+
 class StockPrediction(BaseModel):
     horizon_days: int = 30
     current_price: float | None = None
@@ -159,6 +172,8 @@ class StockPrediction(BaseModel):
     ma20: float | None = None
     ma60: float | None = None
     volatility_pct: float | None = None
+    tomorrow: HorizonForecast | None = None
+    short_term: HorizonForecast | None = None
     factors: list[PredictionFactor] = Field(default_factory=list)
     rationale: str
     disclaimer: str = (
@@ -191,6 +206,10 @@ class RankedStockPrediction(BaseModel):
     predicted_low: float | None = None
     predicted_high: float | None = None
     predicted_return_pct: float
+    tomorrow_return_pct: float | None = None
+    tomorrow_price: float | None = None
+    short_term_return_pct: float | None = None
+    short_term_price: float | None = None
     direction: PredictionDirection
     confidence: float
     action: DecisionAction
