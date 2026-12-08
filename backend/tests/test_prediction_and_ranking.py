@@ -642,3 +642,122 @@ def test_prediction_includes_tomorrow_and_short_term_horizons():
     assert pred.short_term.predicted_price is not None
     assert pred.short_term.predicted_low is not None and pred.short_term.predicted_high is not None
     assert pred.short_term.predicted_low < pred.short_term.predicted_price < pred.short_term.predicted_high
+
+
+def test_prediction_1d_mean_reversion_after_sharp_selloff_and_spike():
+    raw = RawFinancialMetrics(eps=20.0, gross_margin=35.0, pe_ratio=16.0, revenue_yoy=10.0, revenue_qoq=3.0)
+    # Sharp -6.5% selloff with volume climax below MA5 -> expects short-term rebound
+    selloff_quote = QuoteSnapshot(
+        symbol="2317",
+        name="鴻海",
+        sector="電子代工",
+        is_etf=False,
+        price=200.0,
+        change_percent=-6.5,
+        volume=60_000_000,
+        avg_volume_20d=30_000_000,
+        ma5=212.0,
+        ma20=215.0,
+        ma60=210.0,
+        rsi_14=36.0,
+        volatility_pct=30.0,
+    )
+    metrics_down = analyze_financial_metrics(selloff_quote, raw)
+    decision_down = generate_decision(selloff_quote, metrics_down, [], _make_sentiment(50.0, "中立"))
+    pred_down = generate_prediction(selloff_quote, raw, metrics_down, decision_down)
+
+    assert pred_down.tomorrow is not None
+    assert pred_down.tomorrow.predicted_return_pct > 0.0
+    assert "反彈" in pred_down.tomorrow.summary
+
+    # Sharp +6.5% spike above MA5 with overbought RSI -> expects short-term pullback
+    spike_quote = QuoteSnapshot(
+        symbol="2317",
+        name="鴻海",
+        sector="電子代工",
+        is_etf=False,
+        price=230.0,
+        change_percent=6.5,
+        volume=50_000_000,
+        avg_volume_20d=30_000_000,
+        ma5=216.0,
+        ma20=210.0,
+        ma60=205.0,
+        rsi_14=74.0,
+        volatility_pct=30.0,
+    )
+    metrics_up = analyze_financial_metrics(spike_quote, raw)
+    decision_up = generate_decision(spike_quote, metrics_up, [], _make_sentiment(50.0, "中立"))
+    pred_up = generate_prediction(spike_quote, raw, metrics_up, decision_up)
+
+    assert pred_up.tomorrow is not None
+    assert pred_up.tomorrow.predicted_return_pct < 0.0
+    assert "獲利回吐" in pred_up.tomorrow.summary
+
+
+def test_prediction_30d_dampens_extreme_ma60_overextension():
+    raw = RawFinancialMetrics(eps=25.0, gross_margin=45.0, pe_ratio=17.0, revenue_yoy=15.0, revenue_qoq=5.0)
+    healthy_quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=1050.0,
+        ma5=1040.0,
+        ma20=1020.0,
+        ma60=1000.0,  # +5% above MA60
+        rsi_14=58.0,
+        volatility_pct=25.0,
+    )
+    overextended_quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=1350.0,
+        ma5=1300.0,
+        ma20=1200.0,
+        ma60=1000.0,  # +35% above MA60
+        rsi_14=74.0,
+        volatility_pct=35.0,
+    )
+    m1 = analyze_financial_metrics(healthy_quote, raw)
+    d1 = generate_decision(healthy_quote, m1, [], _make_sentiment(55.0, "中立"))
+    p1 = generate_prediction(healthy_quote, raw, m1, d1)
+
+    m2 = analyze_financial_metrics(overextended_quote, raw)
+    d2 = generate_decision(overextended_quote, m2, [], _make_sentiment(55.0, "中立"))
+    p2 = generate_prediction(overextended_quote, raw, m2, d2)
+
+    assert p2.predicted_return_pct < p1.predicted_return_pct
+    assert "正乖離季線" in p2.trend_signal
+
+
+def test_prediction_handles_zero_and_boundary_inputs_safely():
+    quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=0.0,
+        change_percent=None,
+        volume=0,
+        avg_volume_20d=0,
+        ma5=0.0,
+        ma20=0.0,
+        ma60=0.0,
+        rsi_14=0.0,
+        volatility_pct=0.0,
+        price_history=[{"date": "12/07", "close": 100.0}, {"date": "12/08", "close": 95.0}],
+    )
+    raw = RawFinancialMetrics()
+    metrics = analyze_financial_metrics(quote, raw)
+    decision = generate_decision(quote, metrics, [], _make_sentiment(50.0, "中立"))
+    pred = generate_prediction(quote, raw, metrics, decision)
+
+    assert pred.current_price is None
+    assert pred.predicted_price is None
+    assert pred.tomorrow is not None
+    assert pred.tomorrow.predicted_price is None
+    assert pred.short_term is not None
+    assert pred.short_term.predicted_price is None
