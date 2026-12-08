@@ -16,7 +16,7 @@ from app.config import (
     get_fallback_market_cap,
     is_etf_symbol,
 )
-from app.models import QuoteSnapshot, RawFinancialMetrics
+from app.models import OvernightMacroSnapshot, QuoteSnapshot, RawFinancialMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -191,9 +191,84 @@ class TWSECache:
             logger.warning("Failed to fetch TPEX PE ratio analysis: %s", exc)
 
 
+class OvernightMacroCache:
+    """In-memory TTL cache for overnight US market cues (^GSPC, ^SOX, TSM ADR)."""
+
+    def __init__(self, ttl_seconds: int = 1800, fail_backoff_seconds: int = 120) -> None:
+        self.ttl = ttl_seconds
+        self.fail_backoff = fail_backoff_seconds
+        self._data: dict[str, Any] | None = None
+        self._ts: float = 0.0
+        self._fail_ts: float = 0.0
+        self._lock = asyncio.Lock()
+
+    def _needs_refresh(self) -> bool:
+        now = time.monotonic()
+        if self._fail_ts > 0 and (now - self._fail_ts) < self.fail_backoff:
+            return False
+        return self._data is None or (now - self._ts) > self.ttl
+
+    async def get_snapshot(self, tw_last_trade_date: str | None) -> OvernightMacroSnapshot | None:
+        if self._needs_refresh():
+            async with self._lock:
+                if self._needs_refresh():
+                    await asyncio.to_thread(self._refresh_sync)
+        if not self._data:
+            return None
+        us_date = self._data.get("trade_date")
+        is_fresh = bool(
+            us_date
+            and tw_last_trade_date
+            and str(us_date) >= str(tw_last_trade_date)
+        )
+        return OvernightMacroSnapshot(
+            trade_date=us_date,
+            sp500_change_pct=self._data.get("sp500_change_pct"),
+            sox_change_pct=self._data.get("sox_change_pct"),
+            tsm_adr_change_pct=self._data.get("tsm_adr_change_pct"),
+            is_fresh_for_tw=is_fresh,
+        )
+
+    def _refresh_sync(self) -> None:
+        try:
+            mapping = {
+                "sp500_change_pct": "^GSPC",
+                "sox_change_pct": "^SOX",
+                "tsm_adr_change_pct": "TSM",
+            }
+            fetched: dict[str, Any] = {}
+            dates: list[str] = []
+            for key, sym in mapping.items():
+                try:
+                    hist = yf.Ticker(sym).history(period="5d", interval="1d", auto_adjust=False)
+                    if hist is None or hist.empty:
+                        continue
+                    closes = hist["Close"].dropna()
+                    if len(closes) < 2:
+                        continue
+                    c_now = _safe_float(closes.iloc[-1])
+                    c_prev = _safe_float(closes.iloc[-2])
+                    if c_now is not None and c_prev and c_prev > 0:
+                        fetched[key] = round((c_now - c_prev) / c_prev * 100.0, 2)
+                        dates.append(closes.index[-1].strftime("%Y-%m-%d"))
+                except Exception as exc:
+                    logger.debug("Overnight macro fetch failed for %s: %s", sym, exc)
+            if fetched and dates:
+                fetched["trade_date"] = max(dates)
+                self._data = fetched
+                self._ts = time.monotonic()
+                self._fail_ts = 0.0
+            else:
+                self._fail_ts = time.monotonic()
+        except Exception as exc:
+            self._fail_ts = time.monotonic()
+            logger.warning("Overnight macro refresh failed: %s", exc)
+
+
 class MarketDataProvider:
     def __init__(self) -> None:
         self.twse_cache = TWSECache(ttl_seconds=600)
+        self.macro_cache = OvernightMacroCache(ttl_seconds=1800)
 
     async def resolve_symbol_meta(self, symbol: str) -> tuple[str, str, bool]:
         """Return (name, sector, is_etf) for a validated Taiwan stock symbol."""
@@ -332,6 +407,13 @@ class MarketDataProvider:
             market_cap = get_fallback_market_cap(sym)
         market_cap_tier = classify_market_cap_tier(market_cap, is_etf=etf)
 
+        last_trade_date = yf_data.get("last_trade_date")
+        overnight_macro = (
+            await self.macro_cache.get_snapshot(last_trade_date)
+            if yf_data.get("ok") and last_trade_date
+            else None
+        )
+
         quote = QuoteSnapshot(
             symbol=sym,
             name=name,
@@ -357,6 +439,8 @@ class MarketDataProvider:
             low_52w=round(yf_data["low_52w"], 2) if yf_data.get("low_52w") is not None else None,
             dividend_yield=round(dividend_yield, 2) if dividend_yield is not None else None,
             pb_ratio=round(pb_ratio, 2) if pb_ratio is not None else None,
+            last_trade_date=last_trade_date,
+            overnight_macro=overnight_macro,
             price_history=yf_data.get("price_history", []),
             data_source=" + ".join(sources) if sources else "離線/暫無即時報價",
         )
@@ -455,6 +539,7 @@ class MarketDataProvider:
 
                 # Last 30 trading days for mini chart
                 tail_hist = closes.tail(30)
+                last_trade_date = closes.index[-1].strftime("%Y-%m-%d")
                 price_history = [
                     {"date": idx.strftime("%m/%d"), "close": round(float(val), 2)}
                     for idx, val in tail_hist.items()
@@ -578,6 +663,7 @@ class MarketDataProvider:
                         "volatility_pct": volatility_pct,
                         "high_52w": high_52w,
                         "low_52w": low_52w,
+                        "last_trade_date": last_trade_date,
                         "price_history": price_history,
                         "pe_ratio": pe_ratio,
                         "pb_ratio": pb_ratio,

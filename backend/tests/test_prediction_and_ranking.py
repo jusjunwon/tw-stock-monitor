@@ -12,7 +12,7 @@ from app.engine.decision import generate_decision
 from app.engine.pipeline import AnalysisPipeline
 from app.engine.predictor import generate_prediction
 from app.main import create_app
-from app.models import EarningsBrief, NewsItem, QuoteSnapshot, RawFinancialMetrics
+from app.models import EarningsBrief, NewsItem, OvernightMacroSnapshot, QuoteSnapshot, RawFinancialMetrics
 
 
 def _make_sentiment(score: float, label: str) -> dict[str, int | float | str]:
@@ -761,3 +761,84 @@ def test_prediction_handles_zero_and_boundary_inputs_safely():
     assert pred.tomorrow.predicted_price is None
     assert pred.short_term is not None
     assert pred.short_term.predicted_price is None
+
+
+def test_prediction_overnight_us_macro_fresh_vs_stale_and_sector_beta():
+    raw = RawFinancialMetrics(eps=45.0, gross_margin=55.0, pe_ratio=18.0, revenue_yoy=20.0, revenue_qoq=5.0)
+    crash_macro_fresh = OvernightMacroSnapshot(
+        trade_date="2026-12-04",
+        sp500_change_pct=-1.47,
+        sox_change_pct=-6.40,
+        tsm_adr_change_pct=-4.69,
+        is_fresh_for_tw=True,
+    )
+    crash_macro_stale = OvernightMacroSnapshot(
+        trade_date="2026-12-03",
+        sp500_change_pct=-1.47,
+        sox_change_pct=-6.40,
+        tsm_adr_change_pct=-4.69,
+        is_fresh_for_tw=False,
+    )
+
+    # Tech stock after mild -2.3% drop + fresh US semi crash -> must predict negative 1D return
+    tech_base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=2260.0,
+        change_percent=-2.38,
+        ma5=2300.0,
+        ma20=2280.0,
+        ma60=2200.0,
+        rsi_14=46.0,
+        volatility_pct=28.0,
+    )
+    tech_fresh = tech_base.model_copy(update={"overnight_macro": crash_macro_fresh})
+    tech_stale = tech_base.model_copy(update={"overnight_macro": crash_macro_stale})
+
+    m = analyze_financial_metrics(tech_base, raw)
+    d = generate_decision(tech_base, m, [], _make_sentiment(50.0, "中立"))
+    p_none = generate_prediction(tech_base, raw, m, d)
+    p_stale = generate_prediction(tech_stale, raw, m, d)
+    p_fresh = generate_prediction(tech_fresh, raw, m, d)
+
+    # Stale US macro must be completely ignored (no double-counting)
+    assert p_stale.tomorrow is not None and p_none.tomorrow is not None
+    assert p_stale.tomorrow.predicted_return_pct == p_none.tomorrow.predicted_return_pct
+
+    # Fresh US semi crash must drive tech 1D forecast strongly negative
+    assert p_fresh.tomorrow is not None
+    assert p_fresh.tomorrow.predicted_return_pct < -1.0
+    assert "隔夜美股" in p_fresh.tomorrow.summary
+
+    # Defensive financial stock should have much smaller sensitivity to SOX/TSM crash than tech
+    fin_fresh = tech_fresh.model_copy(
+        update={"symbol": "2881", "name": "富邦金", "sector": "金融金控"}
+    )
+    p_fin = generate_prediction(fin_fresh, raw, m, d)
+    assert p_fin.tomorrow is not None
+    assert p_fin.tomorrow.predicted_return_pct > p_fresh.tomorrow.predicted_return_pct
+
+
+def test_prediction_zero_ma_and_vol_fallback_to_price_history():
+    history = [{"date": f"11/{i:02d}", "close": 100.0 + i * 0.5} for i in range(1, 25)]
+    quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=history[-1]["close"],
+        ma5=0.0,
+        ma20=0.0,
+        volatility_pct=0.0,
+        price_history=history,
+    )
+    raw = RawFinancialMetrics()
+    m = analyze_financial_metrics(quote, raw)
+    d = generate_decision(quote, m, [], _make_sentiment(50.0, "中立"))
+    pred = generate_prediction(quote, raw, m, d)
+
+    assert pred.ma5 is not None and pred.ma5 > 0
+    assert pred.ma20 is not None and pred.ma20 > 0
+    assert pred.volatility_pct is not None and pred.volatility_pct > 0

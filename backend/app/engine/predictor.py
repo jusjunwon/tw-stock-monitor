@@ -67,15 +67,63 @@ def _compute_price_band(
     return target, low, high
 
 
+DEFENSIVE_SECTOR_KEYWORDS = ("金融", "金控", "電信", "食品", "傳產", "民生", "銀行")
+
+
+def _compute_overnight_macro_1d(quote: QuoteSnapshot) -> tuple[float, str | None]:
+    """
+    Compute sector-aware overnight US market impulse (^GSPC, ^SOX, TSM ADR) for Taiwan's
+    next trading day. Only activates when `is_fresh_for_tw` is True (US session closed
+    after Taiwan's latest close), preventing stale double-counting.
+    """
+    macro = quote.overnight_macro
+    if macro is None or not macro.is_fresh_for_tw:
+        return 0.0, None
+
+    spx = macro.sp500_change_pct
+    sox = macro.sox_change_pct
+    tsm = macro.tsm_adr_change_pct
+    if spx is None and sox is None and tsm is None:
+        return 0.0, None
+
+    is_2x_etf = quote.is_etf and quote.symbol.upper().endswith("L")
+    is_defensive = (not quote.is_etf) and any(
+        kw in (quote.sector or "") for kw in DEFENSIVE_SECTOR_KEYWORDS
+    )
+
+    if is_2x_etf:
+        w_spx, w_sox, w_tsm = 0.50, 0.32, 0.22
+    elif is_defensive:
+        w_spx, w_sox, w_tsm = 0.22, 0.05, 0.03
+    else:
+        w_spx, w_sox, w_tsm = 0.28, 0.18, 0.12
+
+    contrib = 0.0
+    parts: list[str] = []
+    if spx is not None:
+        contrib += w_spx * spx
+        parts.append(f"標普 {spx:+.1f}%")
+    if sox is not None:
+        contrib += w_sox * sox
+        parts.append(f"費半 {sox:+.1f}%")
+    if tsm is not None:
+        contrib += w_tsm * tsm
+        parts.append(f"台積電ADR {tsm:+.1f}%")
+
+    clamped = _clamp(contrib, -3.2, 3.2)
+    note = f"隔夜美股（{'／'.join(parts)}）"
+    return clamped, note
+
+
 def _extract_fallback_technicals(
     quote: QuoteSnapshot,
 ) -> tuple[float | None, float | None, float | None, float | None, float | None]:
     """Use precomputed technicals on QuoteSnapshot, falling back to price_history if needed."""
-    ma5 = quote.ma5
-    ma20 = quote.ma20
-    ma60 = quote.ma60
+    ma5 = quote.ma5 if (quote.ma5 is not None and quote.ma5 > 0) else None
+    ma20 = quote.ma20 if (quote.ma20 is not None and quote.ma20 > 0) else None
+    ma60 = quote.ma60 if (quote.ma60 is not None and quote.ma60 > 0) else None
     rsi_14 = quote.rsi_14
-    vol_pct = quote.volatility_pct
+    vol_pct = quote.volatility_pct if (quote.volatility_pct is not None and quote.volatility_pct > 0) else None
 
     closes = [
         float(p["close"])
@@ -340,16 +388,19 @@ def generate_prediction(
     )
 
     # ── Tomorrow (1D) & Short-Term (5D) Forecasts ──
-    # 1D uses volatility-normalized short-term mean-reversion (prevents chasing single-day
-    # spikes/crashes) blended with gentle sentiment & fundamental drift.
+    # 1D combines smooth short-term mean-reversion (prevents chasing single-day
+    # spikes/crashes) with fresh overnight US market cues (^GSPC / ^SOX / TSM ADR)
+    # when available, plus gentle sentiment & fundamental drift.
     mr_1d = 0.0
     mr_notes: list[str] = []
+    macro_1d, macro_note = _compute_overnight_macro_1d(quote)
+    if macro_note:
+        mr_notes.append(macro_note)
+
     if chg_1d is not None:
         z_1d = chg_1d / max(sigma_1d, 0.8)
-        if abs(z_1d) >= 0.8:
-            mr_1d += -_clamp(chg_1d * 0.12, -0.80, 0.80)
-        else:
-            mr_1d += -_clamp(chg_1d * 0.05, -0.25, 0.25)
+        # Smooth continuous base mean-reversion (no step discontinuity)
+        mr_1d += -_clamp(chg_1d * 0.08, -0.75, 0.75)
 
         if abs(z_1d) >= 1.5:
             mr_1d += -math.copysign(min(0.40, (abs(z_1d) - 1.5) * 0.20), z_1d)
@@ -362,21 +413,24 @@ def generate_prediction(
                 mr_notes.append(f"前日急漲 {chg_1d:+.1f}% 留意短線獲利回吐")
 
     if price is not None and ma5 is not None and ma5 > 0:
-        mr_1d += -_clamp(dev_ma5 * 0.08, -0.50, 0.50)
+        mr_1d += -_clamp(dev_ma5 * 0.05, -0.40, 0.40)
 
     if rsi_14 is not None:
         if rsi_14 <= 38.0:
-            mr_1d += _clamp((40.0 - rsi_14) * 0.02, 0.0, 0.35)
+            mr_1d += _clamp((40.0 - rsi_14) * 0.015, 0.0, 0.25)
         elif rsi_14 >= 68.0:
-            mr_1d -= _clamp((rsi_14 - 66.0) * 0.02, 0.0, 0.35)
+            mr_1d -= _clamp((rsi_14 - 66.0) * 0.015, 0.0, 0.25)
 
-    raw_1d = mr_1d * 0.45 + sent_contrib * 0.035 + fund_contrib * 0.02
+    if macro_note is not None:
+        raw_1d = macro_1d + mr_1d * 0.55 + sent_contrib * 0.03 + fund_contrib * 0.015
+    else:
+        raw_1d = mr_1d * 0.35 + sent_contrib * 0.03 + fund_contrib * 0.015
     ret_1d = round(_clamp(raw_1d, -3.5, 3.8), 2)
     dir_1d = _direction_from_return(ret_1d, bull_thresh=1.2, mild_bull_thresh=0.35)
     p_1d, lo_1d, hi_1d = _compute_price_band(
         price, ret_1d, vol_pct, days=1, default_sigma=0.018, min_band=0.012, max_band=0.055
     )
-    conf_1d = round(_clamp(confidence - 6.0, 30.0, 88.0), 1)
+    conf_1d = round(_clamp(confidence - (3.0 if macro_note else 6.0), 30.0, 88.0), 1)
     s_1d = "+" if ret_1d >= 0 else ""
     mr_clause = f"（{'，'.join(mr_notes)}）" if mr_notes else ""
     tomorrow_forecast = HorizonForecast(
@@ -390,7 +444,7 @@ def generate_prediction(
         direction=dir_1d,
         confidence=conf_1d,
         summary=(
-            f"依短線均值回歸、MA5 乖離與 24 小時新聞情緒推估{mr_clause}，"
+            f"依短線均值回歸、MA5 乖離與{'隔夜美股連動及 ' if macro_note else ''}24 小時新聞情緒推估{mr_clause}，"
             f"次一交易日偏向「{dir_1d}」（預估 {s_1d}{ret_1d:.2f}%）。"
         ),
     )

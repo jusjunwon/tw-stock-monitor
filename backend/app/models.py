@@ -33,6 +33,14 @@ class AddWatchlistRequest(BaseModel):
     symbol: str = Field(..., min_length=2, max_length=12, description="台股代號，例如 2330, 0050, 00631L")
 
 
+class OvernightMacroSnapshot(BaseModel):
+    trade_date: str | None = None  # YYYY-MM-DD of latest completed US session
+    sp500_change_pct: float | None = None
+    sox_change_pct: float | None = None
+    tsm_adr_change_pct: float | None = None
+    is_fresh_for_tw: bool = False  # True iff US trade_date >= TW last_trade_date
+
+
 class QuoteSnapshot(BaseModel):
     symbol: str
     name: str
@@ -57,6 +65,8 @@ class QuoteSnapshot(BaseModel):
     dividend_yield: float | None = None
     pb_ratio: float | None = None
     currency: str = "TWD"
+    last_trade_date: str | None = None
+    overnight_macro: OvernightMacroSnapshot | None = None
     price_history: list[dict[str, float | str]] = Field(default_factory=list)
     data_source: str = ""
 
