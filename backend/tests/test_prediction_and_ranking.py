@@ -12,7 +12,14 @@ from app.engine.decision import generate_decision
 from app.engine.pipeline import AnalysisPipeline
 from app.engine.predictor import generate_prediction
 from app.main import create_app
-from app.models import EarningsBrief, NewsItem, OvernightMacroSnapshot, QuoteSnapshot, RawFinancialMetrics
+from app.models import (
+    EarningsBrief,
+    InstitutionalFlowSnapshot,
+    NewsItem,
+    OvernightMacroSnapshot,
+    QuoteSnapshot,
+    RawFinancialMetrics,
+)
 
 
 def _make_sentiment(score: float, label: str) -> dict[str, int | float | str]:
@@ -842,3 +849,367 @@ def test_prediction_zero_ma_and_vol_fallback_to_price_history():
     assert pred.ma5 is not None and pred.ma5 > 0
     assert pred.ma20 is not None and pred.ma20 > 0
     assert pred.volatility_pct is not None and pred.volatility_pct > 0
+
+
+def test_prediction_multi_metric_valuation_dividend_yield_and_pb_without_pe():
+    # High dividend yield + low P/B should provide positive valuation support even when P/E is missing
+    quote = QuoteSnapshot(
+        symbol="2886",
+        name="兆豐金",
+        sector="官股金融",
+        is_etf=False,
+        price=40.0,
+        ma5=40.0,
+        ma20=40.0,
+        ma60=40.0,
+        rsi_14=50.0,
+        volatility_pct=16.0,
+        dividend_yield=6.2,
+        pb_ratio=0.95,
+    )
+    raw = RawFinancialMetrics(eps=2.5, gross_margin=None, pe_ratio=None, revenue_yoy=8.0, revenue_qoq=2.0)
+    m = analyze_financial_metrics(quote, raw)
+    d = generate_decision(quote, m, [], _make_sentiment(50.0, "中立"))
+    pred = generate_prediction(quote, raw, m, d)
+
+    val_factor = pred.factors[1]
+    assert val_factor.name == "估值修復空間"
+    assert val_factor.contribution_pct > 0.5
+    assert "殖利率" in val_factor.detail
+    assert "股價淨值比" in val_factor.detail
+
+
+def test_prediction_relative_strength_vs_taiex_differentiates_leaders_and_laggards():
+    macro = OvernightMacroSnapshot(
+        trade_date="2026-12-04",
+        twii_return_20d=2.0,
+        twii_return_60d=5.0,
+        is_fresh_for_tw=False,
+    )
+    raw = RawFinancialMetrics(eps=20.0, gross_margin=40.0, pe_ratio=16.5, revenue_yoy=10.0, revenue_qoq=3.0)
+    leader = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=1000.0,
+        ma5=995.0,
+        ma20=985.0,
+        ma60=960.0,
+        return_20d=14.0,  # +12% vs TAIEX
+        return_60d=25.0,  # +20% vs TAIEX
+        rsi_14=58.0,
+        volatility_pct=24.0,
+        overnight_macro=macro,
+    )
+    laggard = leader.model_copy(update={"return_20d": -8.0, "return_60d": -12.0})
+
+    m = analyze_financial_metrics(leader, raw)
+    d = generate_decision(leader, m, [], _make_sentiment(50.0, "中立"))
+    p_lead = generate_prediction(leader, raw, m, d)
+    p_lag = generate_prediction(laggard, raw, m, d)
+
+    assert p_lead.predicted_return_pct > p_lag.predicted_return_pct
+    assert p_lead.short_term is not None and p_lag.short_term is not None
+    assert p_lead.short_term.predicted_return_pct > p_lag.short_term.predicted_return_pct
+    assert "相對大盤強勢領漲" in p_lead.trend_signal
+    assert "相對大盤動能落後" in p_lag.trend_signal
+
+
+def test_prediction_institutional_flow_buy_vs_sell_and_zero_volume_safety():
+    raw = RawFinancialMetrics(eps=20.0, gross_margin=40.0, pe_ratio=16.5, revenue_yoy=10.0, revenue_qoq=3.0)
+    base = QuoteSnapshot(
+        symbol="2317",
+        name="鴻海",
+        sector="電子代工",
+        is_etf=False,
+        price=200.0,
+        volume=10_000_000,
+        avg_volume_20d=10_000_000,
+        ma5=200.0,
+        ma20=200.0,
+        ma60=200.0,
+        rsi_14=50.0,
+        volatility_pct=25.0,
+    )
+    buy_flow = InstitutionalFlowSnapshot(
+        trade_date="2026-12-04",
+        foreign_net_shares=1_500_000,
+        trust_net_shares=500_000,
+        dealer_net_shares=200_000,
+        total_net_shares=2_200_000,
+        net_volume_ratio=0.22,
+    )
+    sell_flow = InstitutionalFlowSnapshot(
+        trade_date="2026-12-04",
+        foreign_net_shares=-1_800_000,
+        trust_net_shares=-400_000,
+        dealer_net_shares=-100_000,
+        total_net_shares=-2_300_000,
+        net_volume_ratio=-0.23,
+    )
+    zero_vol_flow = InstitutionalFlowSnapshot(
+        trade_date="2026-12-04",
+        total_net_shares=100_000,
+        net_volume_ratio=None,
+    )
+
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+    p_buy = generate_prediction(base.model_copy(update={"institutional_flow": buy_flow}), raw, m, d)
+    p_sell = generate_prediction(base.model_copy(update={"institutional_flow": sell_flow}), raw, m, d)
+    p_zero_vol = generate_prediction(
+        base.model_copy(update={"volume": 0, "avg_volume_20d": 0, "institutional_flow": zero_vol_flow}),
+        raw,
+        m,
+        d,
+    )
+
+    assert p_buy.predicted_return_pct > p_sell.predicted_return_pct
+    assert p_buy.tomorrow is not None and p_sell.tomorrow is not None
+    assert p_buy.tomorrow.predicted_return_pct > p_sell.tomorrow.predicted_return_pct
+    assert p_buy.short_term is not None and p_sell.short_term is not None
+    assert p_buy.short_term.predicted_return_pct > p_sell.short_term.predicted_return_pct
+    assert "三大法人淨買超" in p_buy.trend_signal
+    assert "投信同步加碼" in p_buy.trend_signal
+    assert p_zero_vol.predicted_price is not None
+
+
+def test_prediction_overnight_macro_carries_into_5d_and_clamps_extreme_vix():
+    raw = RawFinancialMetrics(eps=20.0, gross_margin=40.0, pe_ratio=16.5, revenue_yoy=10.0, revenue_qoq=3.0)
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=1000.0,
+        ma5=1000.0,
+        ma20=1000.0,
+        ma60=1000.0,
+        rsi_14=50.0,
+        volatility_pct=25.0,
+    )
+    shock = OvernightMacroSnapshot(
+        trade_date="2026-12-04",
+        sp500_change_pct=-2.5,
+        sox_change_pct=-5.0,
+        tsm_adr_change_pct=-4.5,
+        vix_level=30.0,
+        vix_change_pct=150.0,  # Extreme spike must be clamped safely
+        is_fresh_for_tw=True,
+    )
+    stale = shock.model_copy(update={"is_fresh_for_tw": False})
+
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+    p_none = generate_prediction(base, raw, m, d)
+    p_stale = generate_prediction(base.model_copy(update={"overnight_macro": stale}), raw, m, d)
+    p_fresh = generate_prediction(base.model_copy(update={"overnight_macro": shock}), raw, m, d)
+
+    assert p_none.short_term is not None and p_stale.short_term is not None and p_fresh.short_term is not None
+    assert p_stale.short_term.predicted_return_pct == p_none.short_term.predicted_return_pct
+    assert p_fresh.short_term.predicted_return_pct < p_none.short_term.predicted_return_pct - 1.0
+    assert p_fresh.tomorrow is not None
+    assert -3.5 <= p_fresh.tomorrow.predicted_return_pct < -1.5
+
+
+@pytest.mark.asyncio
+async def test_twse_cache_t86_parsing_no_double_counting(monkeypatch):
+    from app.providers.market_data import TWSECache
+
+    fake_payload = {
+        "stat": "OK",
+        "data": [
+            [
+                "2330", "台積電",
+                "10,000,000", "4,000,000", "6,000,000",  # 外陸資(不含自營) net = +6M
+                "500,000", "200,000", "300,000",          # 外資自營 net = +0.3M -> foreign total = 6.3M
+                "2,000,000", "500,000", "1,500,000",      # 投信 net = +1.5M
+                "-800,000",                                # 自營商合計 net = -0.8M
+                "100,000", "200,000", "-100,000",
+                "100,000", "800,000", "-700,000",
+                "7,000,000",                               # 三大法人買賣超股數 (official total)
+            ]
+        ],
+    }
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return fake_payload
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_args):
+            return False
+        async def get(self, *_args, **_kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr("app.providers.market_data.httpx.AsyncClient", FakeClient)
+    cache = TWSECache()
+    row = await cache.get_t86("2330")
+    assert row is not None
+    assert row["foreign_net_shares"] == 6_300_000
+    assert row["trust_net_shares"] == 1_500_000
+    assert row["dealer_net_shares"] == -800_000
+    assert row["total_net_shares"] == 7_000_000
+
+
+def test_prediction_nan_and_inf_inputs_do_not_poison_forecasts():
+    import math
+
+    raw = RawFinancialMetrics()
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=1000.0,
+        ma5=1000.0,
+        ma20=1000.0,
+        ma60=1000.0,
+        rsi_14=50.0,
+        volatility_pct=26.0,
+    )
+    poisoned = base.model_copy(
+        update={
+            "rsi_14": float("nan"),
+            "volatility_pct": float("nan"),
+            "return_20d": float("nan"),
+            "return_60d": float("inf"),
+            "dividend_yield": float("nan"),
+            "pb_ratio": float("inf"),
+            "overnight_macro": OvernightMacroSnapshot(
+                trade_date="2026-12-08",
+                sp500_change_pct=float("nan"),
+                vix_level=float("nan"),
+                twii_return_20d=float("nan"),
+                is_fresh_for_tw=True,
+            ),
+            "institutional_flow": InstitutionalFlowSnapshot(
+                trade_date="2026-12-08",
+                total_net_shares=100_000,
+                net_volume_ratio=float("nan"),
+            ),
+        }
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+    p_clean = generate_prediction(base, raw, m, d)
+    p_nan = generate_prediction(poisoned, raw, m, d)
+
+    assert math.isfinite(p_nan.predicted_return_pct)
+    assert p_nan.tomorrow is not None and math.isfinite(p_nan.tomorrow.predicted_return_pct)
+    assert p_nan.short_term is not None and math.isfinite(p_nan.short_term.predicted_return_pct)
+    # NaN in return_20d must NOT trigger max bullish relative strength bonus
+    assert abs(p_nan.predicted_return_pct - p_clean.predicted_return_pct) < 1.0
+
+
+def test_prediction_intraday_t86_ratio_clamped_and_vix_risk_premium():
+    raw = RawFinancialMetrics(eps=20.0, gross_margin=40.0, pe_ratio=16.5, revenue_yoy=10.0, revenue_qoq=3.0)
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體",
+        is_etf=False,
+        price=1000.0,
+        ma5=1000.0,
+        ma20=1000.0,
+        ma60=1000.0,
+        rsi_14=50.0,
+        volatility_pct=25.0,
+    )
+    # Absurd intraday mismatch ratio (-12.2x volume) must be clamped to <= 100%
+    mismatch = base.model_copy(
+        update={
+            "institutional_flow": InstitutionalFlowSnapshot(
+                trade_date="2026-12-07",
+                total_net_shares=-6_000_000,
+                net_volume_ratio=-12.2,
+            )
+        }
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+    p_mismatch = generate_prediction(mismatch, raw, m, d)
+    assert "1220" not in p_mismatch.trend_signal
+    assert "100.0%" in p_mismatch.trend_signal
+
+    # VIX fear premium: elevated VIX (28) should lift 30D forecast vs complacent VIX (12)
+    high_vix = base.model_copy(
+        update={
+            "overnight_macro": OvernightMacroSnapshot(
+                trade_date="2026-12-08", vix_level=28.0, is_fresh_for_tw=False
+            )
+        }
+    )
+    low_vix = base.model_copy(
+        update={
+            "overnight_macro": OvernightMacroSnapshot(
+                trade_date="2026-12-08", vix_level=12.0, is_fresh_for_tw=False
+            )
+        }
+    )
+    p_hi = generate_prediction(high_vix, raw, m, d)
+    p_lo = generate_prediction(low_vix, raw, m, d)
+    assert p_hi.predicted_return_pct > p_lo.predicted_return_pct + 1.0
+    assert "VIX=28.0" in p_hi.trend_signal
+
+
+@pytest.mark.asyncio
+async def test_market_data_intraday_t86_uses_avg_volume_and_small_dy_not_scaled_100x(monkeypatch):
+    import pandas as pd
+    from app.providers.market_data import MarketDataProvider
+
+    class FakeTicker:
+        def __init__(self, _sym: str) -> None:
+            self.info = {
+                "shortName": "TSMC",
+                "marketCap": 26_000_000_000_000.0,
+                "trailingPE": 18.0,
+                "dividendYield": 0.45,  # 0.45% already in percentage form -> must NOT become 45.0%
+            }
+            self.quarterly_income_stmt = pd.DataFrame()
+
+        def history(self, **_kwargs):
+            idx = pd.date_range("2026-11-01", periods=25, freq="B")
+            vols = [30_000_000] * 24 + [500_000]  # Last bar is early intraday partial volume
+            return pd.DataFrame(
+                {"Close": [1000.0] * 25, "High": [1010.0] * 25, "Low": [990.0] * 25, "Volume": vols},
+                index=idx,
+            )
+
+    monkeypatch.setattr("app.providers.market_data.yf.Ticker", FakeTicker)
+    provider = MarketDataProvider()
+
+    async def fake_none(_sym: str):
+        return None
+
+    async def fake_t86(_sym: str):
+        return {
+            "trade_date": "2026-12-03",  # Previous trading day != last_trade_date
+            "foreign_net_shares": -3_000_000,
+            "trust_net_shares": -1_000_000,
+            "dealer_net_shares": -500_000,
+            "total_net_shares": -4_500_000,
+        }
+
+    async def fake_macro(_dt: str | None):
+        return None
+
+    monkeypatch.setattr(provider.twse_cache, "get_bwibbu", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_day_all", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_tpex_quote", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_tpex_pe", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_t86", fake_t86)
+    monkeypatch.setattr(provider.macro_cache, "get_snapshot", fake_macro)
+
+    quote, _ = await provider.fetch_market_and_financials("2330")
+    assert quote.dividend_yield == 0.45
+    assert quote.institutional_flow is not None
+    assert quote.institutional_flow.net_volume_ratio is not None
+    # Divided by ~28.8M avg_volume_20d (~-0.156), NOT 500k partial intraday volume (-9.0)
+    assert -0.25 < quote.institutional_flow.net_volume_ratio < -0.10

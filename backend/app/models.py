@@ -38,7 +38,20 @@ class OvernightMacroSnapshot(BaseModel):
     sp500_change_pct: float | None = None
     sox_change_pct: float | None = None
     tsm_adr_change_pct: float | None = None
+    vix_level: float | None = None
+    vix_change_pct: float | None = None
+    twii_return_20d: float | None = None
+    twii_return_60d: float | None = None
     is_fresh_for_tw: bool = False  # True iff US trade_date >= TW last_trade_date
+
+
+class InstitutionalFlowSnapshot(BaseModel):
+    trade_date: str | None = None  # YYYY-MM-DD of TWSE T86 report
+    foreign_net_shares: int | None = None
+    trust_net_shares: int | None = None
+    dealer_net_shares: int | None = None
+    total_net_shares: int | None = None
+    net_volume_ratio: float | None = None  # total_net_shares / daily_volume
 
 
 class QuoteSnapshot(BaseModel):
@@ -58,6 +71,8 @@ class QuoteSnapshot(BaseModel):
     ma5: float | None = None
     ma20: float | None = None
     ma60: float | None = None
+    return_20d: float | None = None
+    return_60d: float | None = None
     rsi_14: float | None = None
     volatility_pct: float | None = None
     high_52w: float | None = None
@@ -67,6 +82,7 @@ class QuoteSnapshot(BaseModel):
     currency: str = "TWD"
     last_trade_date: str | None = None
     overnight_macro: OvernightMacroSnapshot | None = None
+    institutional_flow: InstitutionalFlowSnapshot | None = None
     price_history: list[dict[str, float | str]] = Field(default_factory=list)
     data_source: str = ""
 
@@ -187,7 +203,7 @@ class StockPrediction(BaseModel):
     factors: list[PredictionFactor] = Field(default_factory=list)
     rationale: str
     disclaimer: str = (
-        "本預測由本地多因子量化模型（基本面＋估值修復＋均線/RSI 技術面＋新聞情緒）即時運算，"
+        "本預測由本地多因子量化模型（基本面＋多維估值＋均線/相對強度/籌碼＋隔夜美股與新聞情緒）即時運算，"
         "不消耗 LLM Token，僅供研究參考，不構成任何投資買賣建議。"
     )
 

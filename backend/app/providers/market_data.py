@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -16,7 +17,12 @@ from app.config import (
     get_fallback_market_cap,
     is_etf_symbol,
 )
-from app.models import OvernightMacroSnapshot, QuoteSnapshot, RawFinancialMetrics
+from app.models import (
+    InstitutionalFlowSnapshot,
+    OvernightMacroSnapshot,
+    QuoteSnapshot,
+    RawFinancialMetrics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +30,7 @@ TW_SYMBOL_PATTERN = re.compile(r"^[0-9]{4,6}[A-Z]?$")
 
 TWSE_BWIBBU_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TWSE_STOCK_DAY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+TWSE_T86_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
 TPEX_QUOTES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
 TPEX_PERATIO_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 HTTP_HEADERS = {
@@ -82,6 +89,10 @@ class TWSECache:
         self._tpex_pe: dict[str, dict[str, Any]] = {}
         self._tpex_pe_ts: float = 0.0
         self._tpex_pe_fail_ts: float = 0.0
+        self._t86: dict[str, dict[str, Any]] = {}
+        self._t86_date: str | None = None
+        self._t86_ts: float = 0.0
+        self._t86_fail_ts: float = 0.0
         self._lock = asyncio.Lock()
 
     def _needs_refresh(self, data: dict[str, Any], ts: float, fail_ts: float) -> bool:
@@ -117,6 +128,13 @@ class TWSECache:
                 if self._needs_refresh(self._tpex_pe, self._tpex_pe_ts, self._tpex_pe_fail_ts):
                     await self._refresh_tpex_pe()
         return self._tpex_pe.get(symbol)
+
+    async def get_t86(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._t86, self._t86_ts, self._t86_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._t86, self._t86_ts, self._t86_fail_ts):
+                    await self._refresh_t86()
+        return self._t86.get(symbol)
 
     async def _refresh_bwibbu(self) -> None:
         try:
@@ -190,6 +208,60 @@ class TWSECache:
             self._tpex_pe_fail_ts = time.monotonic()
             logger.warning("Failed to fetch TPEX PE ratio analysis: %s", exc)
 
+    async def _refresh_t86(self) -> None:
+        """Fetch latest TWSE T86 institutional investor net buy/sell (三大法人買賣超)."""
+        tw_tz = timezone(timedelta(hours=8))
+        today_tw = datetime.now(tw_tz).date()
+        try:
+            async with httpx.AsyncClient(timeout=8.0, headers=HTTP_HEADERS) as client:
+                for offset in range(12):
+                    dt = today_tw - timedelta(days=offset)
+                    if dt.weekday() >= 5:
+                        continue
+                    date_param = dt.strftime("%Y%m%d")
+                    resp = await client.get(
+                        TWSE_T86_URL,
+                        params={"date": date_param, "selectType": "ALLBUT0999", "response": "json"},
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    payload = resp.json()
+                    if payload.get("stat") != "OK" or not payload.get("data"):
+                        continue
+                    parsed: dict[str, dict[str, Any]] = {}
+                    iso_date = dt.strftime("%Y-%m-%d")
+                    for row in payload["data"]:
+                        if not isinstance(row, list) or len(row) < 12:
+                            continue
+                        code = str(row[0]).strip().upper()
+                        if not code:
+                            continue
+                        # Official TWSE T86 columns:
+                        # [4]=外陸資買賣超(不含自營), [7]=外資自營買賣超, [10]=投信買賣超, [11]=自營商買賣超, [-1]=三大法人合計
+                        f_main = _safe_int(row[4]) or 0
+                        f_prop = _safe_int(row[7]) if len(row) > 7 else 0
+                        foreign_net = f_main + (f_prop or 0)
+                        trust_net = _safe_int(row[10])
+                        dealer_net = _safe_int(row[11])
+                        total_net = _safe_int(row[-1])
+                        parsed[code] = {
+                            "trade_date": iso_date,
+                            "foreign_net_shares": foreign_net,
+                            "trust_net_shares": trust_net,
+                            "dealer_net_shares": dealer_net,
+                            "total_net_shares": total_net,
+                        }
+                    if parsed:
+                        self._t86 = parsed
+                        self._t86_date = iso_date
+                        self._t86_ts = time.monotonic()
+                        self._t86_fail_ts = 0.0
+                        return
+            self._t86_fail_ts = time.monotonic()
+        except Exception as exc:
+            self._t86_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TWSE T86 institutional flow: %s", exc)
+
 
 class OvernightMacroCache:
     """In-memory TTL cache for overnight US market cues (^GSPC, ^SOX, TSM ADR)."""
@@ -226,6 +298,10 @@ class OvernightMacroCache:
             sp500_change_pct=self._data.get("sp500_change_pct"),
             sox_change_pct=self._data.get("sox_change_pct"),
             tsm_adr_change_pct=self._data.get("tsm_adr_change_pct"),
+            vix_level=self._data.get("vix_level"),
+            vix_change_pct=self._data.get("vix_change_pct"),
+            twii_return_20d=self._data.get("twii_return_20d"),
+            twii_return_60d=self._data.get("twii_return_60d"),
             is_fresh_for_tw=is_fresh,
         )
 
@@ -235,6 +311,7 @@ class OvernightMacroCache:
                 "sp500_change_pct": "^GSPC",
                 "sox_change_pct": "^SOX",
                 "tsm_adr_change_pct": "TSM",
+                "vix_change_pct": "^VIX",
             }
             fetched: dict[str, Any] = {}
             dates: list[str] = []
@@ -250,9 +327,31 @@ class OvernightMacroCache:
                     c_prev = _safe_float(closes.iloc[-2])
                     if c_now is not None and c_prev and c_prev > 0:
                         fetched[key] = round((c_now - c_prev) / c_prev * 100.0, 2)
-                        dates.append(closes.index[-1].strftime("%Y-%m-%d"))
+                        if sym == "^VIX":
+                            fetched["vix_level"] = round(c_now, 2)
+                        else:
+                            dates.append(closes.index[-1].strftime("%Y-%m-%d"))
                 except Exception as exc:
                     logger.debug("Overnight macro fetch failed for %s: %s", sym, exc)
+
+            # TAIEX (^TWII) 20D & 60D benchmark returns for relative strength (RS) calculation
+            try:
+                twii_hist = yf.Ticker("^TWII").history(period="6mo", interval="1d", auto_adjust=False)
+                if twii_hist is not None and not twii_hist.empty:
+                    t_closes = twii_hist["Close"].dropna()
+                    if len(t_closes) >= 21:
+                        c_last = _safe_float(t_closes.iloc[-1])
+                        c_20 = _safe_float(t_closes.iloc[-21])
+                        if c_last and c_20 and c_20 > 0:
+                            fetched["twii_return_20d"] = round((c_last - c_20) / c_20 * 100.0, 2)
+                    if len(t_closes) >= 61:
+                        c_last = _safe_float(t_closes.iloc[-1])
+                        c_60 = _safe_float(t_closes.iloc[-61])
+                        if c_last and c_60 and c_60 > 0:
+                            fetched["twii_return_60d"] = round((c_last - c_60) / c_60 * 100.0, 2)
+            except Exception as exc:
+                logger.debug("TAIEX benchmark fetch failed: %s", exc)
+
             if fetched and dates:
                 fetched["trade_date"] = max(dates)
                 self._data = fetched
@@ -307,9 +406,10 @@ class MarketDataProvider:
         known = KNOWN_TICKERS.get(sym, {})
         etf = bool(known.get("is_etf", is_etf_symbol(sym)))
 
-        twse_bw, twse_day = await asyncio.gather(
+        twse_bw, twse_day, twse_t86 = await asyncio.gather(
             self.twse_cache.get_bwibbu(sym),
             self.twse_cache.get_day_all(sym),
+            self.twse_cache.get_t86(sym),
         )
 
         # If not found on TWSE, check TPEX (OTC / 上櫃)
@@ -414,6 +514,34 @@ class MarketDataProvider:
             else None
         )
 
+        institutional_flow: InstitutionalFlowSnapshot | None = None
+        if twse_t86 and twse_t86.get("total_net_shares") is not None:
+            total_net = twse_t86.get("total_net_shares")
+            t86_date = twse_t86.get("trade_date")
+            avg_vol = yf_data.get("avg_volume_20d")
+            # Only divide by today's volume when T86 matches the same trade date and volume is not
+            # an early intraday partial reading; otherwise use 20-day average volume.
+            same_day_full_vol = (
+                volume is not None
+                and volume > 0
+                and t86_date == last_trade_date
+                and (avg_vol is None or avg_vol <= 0 or volume >= avg_vol * 0.25)
+            )
+            vol_denom = volume if same_day_full_vol else (avg_vol if (avg_vol and avg_vol > 0) else volume)
+            net_ratio = (
+                round(max(-1.0, min(1.0, total_net / vol_denom)), 4)
+                if (total_net is not None and vol_denom and vol_denom > 0)
+                else None
+            )
+            institutional_flow = InstitutionalFlowSnapshot(
+                trade_date=t86_date,
+                foreign_net_shares=twse_t86.get("foreign_net_shares"),
+                trust_net_shares=twse_t86.get("trust_net_shares"),
+                dealer_net_shares=twse_t86.get("dealer_net_shares"),
+                total_net_shares=total_net,
+                net_volume_ratio=net_ratio,
+            )
+
         quote = QuoteSnapshot(
             symbol=sym,
             name=name,
@@ -431,6 +559,8 @@ class MarketDataProvider:
             ma5=round(yf_data["ma5"], 2) if yf_data.get("ma5") is not None else None,
             ma20=round(yf_data["ma20"], 2) if yf_data.get("ma20") is not None else None,
             ma60=round(yf_data["ma60"], 2) if yf_data.get("ma60") is not None else None,
+            return_20d=round(yf_data["return_20d"], 2) if yf_data.get("return_20d") is not None else None,
+            return_60d=round(yf_data["return_60d"], 2) if yf_data.get("return_60d") is not None else None,
             rsi_14=round(yf_data["rsi_14"], 2) if yf_data.get("rsi_14") is not None else None,
             volatility_pct=round(yf_data["volatility_pct"], 2)
             if yf_data.get("volatility_pct") is not None
@@ -441,6 +571,7 @@ class MarketDataProvider:
             pb_ratio=round(pb_ratio, 2) if pb_ratio is not None else None,
             last_trade_date=last_trade_date,
             overnight_macro=overnight_macro,
+            institutional_flow=institutional_flow,
             price_history=yf_data.get("price_history", []),
             data_source=" + ".join(sources) if sources else "離線/暫無即時報價",
         )
@@ -509,6 +640,16 @@ class MarketDataProvider:
                 ma5 = _safe_float(closes.tail(5).mean()) if len(closes) >= 5 else None
                 ma20 = _safe_float(closes.tail(20).mean()) if len(closes) >= 20 else None
                 ma60 = _safe_float(closes.tail(60).mean()) if len(closes) >= 60 else None
+                return_20d: float | None = None
+                return_60d: float | None = None
+                if latest_price is not None and len(closes) >= 21:
+                    c20 = _safe_float(closes.iloc[-21])
+                    if c20 and c20 > 0:
+                        return_20d = (latest_price - c20) / c20 * 100.0
+                if latest_price is not None and len(closes) >= 61:
+                    c60 = _safe_float(closes.iloc[-61])
+                    if c60 and c60 > 0:
+                        return_60d = (latest_price - c60) / c60 * 100.0
 
                 # 14-day RSI
                 rsi_14: float | None = None
@@ -561,8 +702,8 @@ class MarketDataProvider:
                 dy_raw = _safe_float(info.get("dividendYield"))
                 # yfinance dividendYield can be either 0.025 (2.5%) or already 2.5 depending on version
                 dividend_yield = None
-                if dy_raw is not None:
-                    dividend_yield = dy_raw * 100.0 if dy_raw < 0.5 else dy_raw
+                if dy_raw is not None and dy_raw > 0:
+                    dividend_yield = dy_raw * 100.0 if dy_raw < 0.25 else dy_raw
 
                 eps: float | None = None
                 gross_margin: float | None = None
@@ -659,6 +800,8 @@ class MarketDataProvider:
                         "ma5": ma5,
                         "ma20": ma20,
                         "ma60": ma60,
+                        "return_20d": return_20d,
+                        "return_60d": return_60d,
                         "rsi_14": rsi_14,
                         "volatility_pct": volatility_pct,
                         "high_52w": high_52w,
