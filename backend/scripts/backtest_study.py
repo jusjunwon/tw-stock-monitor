@@ -89,7 +89,10 @@ def build_panel(cache: dict) -> pd.DataFrame:
     neutral_raw = RawFinancialMetrics()
 
     rows: list[dict] = []
-    for sym, df in stocks.items():
+    for sym, raw_df in stocks.items():
+        df = raw_df.dropna(subset=["Close"])
+        if len(df) < 67:
+            continue
         meta = KNOWN_TICKERS.get(sym, {})
         sector = meta.get("sector", "台股")
         is_etf = bool(meta.get("is_etf", sym.startswith("00")))

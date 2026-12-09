@@ -102,17 +102,19 @@ def _compute_overnight_macro_1d(quote: QuoteSnapshot) -> tuple[float, str | None
         kw in (quote.sector or "") for kw in DEFENSIVE_SECTOR_KEYWORDS
     )
 
-    # Ridge-regularized sector-specific betas (balances SPX, SOX, TSM ADR & VIX across regimes)
+    # In-sample (2022-2025.01) Ridge-calibrated sector-specific betas:
+    # Taiwan tech & index ETFs are driven primarily by SOX and TSM ADR rather than broad SPX,
+    # preventing sign-flip errors on SPX/SOX divergence days (e.g. SPX up while SOX/TSM down).
     if is_2x_etf:
-        w_spx, w_sox, w_tsm, w_vix = 0.45, 0.20, 0.24, -0.04
+        w_spx, w_sox, w_tsm, w_vix = 0.08, 0.28, 0.29, -0.03
     elif is_tsmc:
-        w_spx, w_sox, w_tsm, w_vix = 0.30, 0.12, 0.22, -0.025
+        w_spx, w_sox, w_tsm, w_vix = 0.10, 0.17, 0.34, -0.015
     elif quote.is_etf:
-        w_spx, w_sox, w_tsm, w_vix = 0.26, 0.12, 0.18, -0.02
+        w_spx, w_sox, w_tsm, w_vix = 0.06, 0.17, 0.22, -0.02
     elif is_defensive:
-        w_spx, w_sox, w_tsm, w_vix = 0.26, 0.04, 0.02, -0.01
+        w_spx, w_sox, w_tsm, w_vix = 0.16, 0.02, 0.03, -0.015
     else:
-        w_spx, w_sox, w_tsm, w_vix = 0.30, 0.13, 0.15, -0.025
+        w_spx, w_sox, w_tsm, w_vix = 0.06, 0.24, 0.09, -0.02
 
     contrib = 0.0
     parts: list[str] = []

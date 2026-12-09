@@ -30,6 +30,7 @@ TW_SYMBOL_PATTERN = re.compile(r"^[0-9]{4,6}[A-Z]?$")
 
 TWSE_BWIBBU_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TWSE_STOCK_DAY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+TWSE_MI_INDEX_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 TWSE_T86_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
 TPEX_QUOTES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
 TPEX_PERATIO_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
@@ -71,6 +72,28 @@ def _safe_int(val: Any) -> int | None:
     return int(f) if f is not None else None
 
 
+def _parse_roc_date(val: Any) -> str | None:
+    """Parse Taiwan ROC date (e.g. '1151209' or '115/12/09') or ISO date into 'YYYY-MM-DD'."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return s
+    digits = re.sub(r"[^0-9]", "", s)
+    if len(digits) == 7:
+        roc_year = int(digits[:3])
+        month = int(digits[3:5])
+        day = int(digits[5:7])
+        year = roc_year + 1911
+        try:
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    return None
+
+
 class TWSECache:
     """In-memory TTL cache for TWSE & TPEX OpenAPI bulk endpoints."""
 
@@ -93,6 +116,10 @@ class TWSECache:
         self._t86_date: str | None = None
         self._t86_ts: float = 0.0
         self._t86_fail_ts: float = 0.0
+        self._mi_index: dict[str, dict[str, Any]] = {}
+        self._mi_index_date: str | None = None
+        self._mi_index_ts: float = 0.0
+        self._mi_index_fail_ts: float = 0.0
         self._lock = asyncio.Lock()
 
     def _needs_refresh(self, data: dict[str, Any], ts: float, fail_ts: float) -> bool:
@@ -135,6 +162,13 @@ class TWSECache:
                 if self._needs_refresh(self._t86, self._t86_ts, self._t86_fail_ts):
                     await self._refresh_t86()
         return self._t86.get(symbol)
+
+    async def get_mi_index(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._mi_index, self._mi_index_ts, self._mi_index_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._mi_index, self._mi_index_ts, self._mi_index_fail_ts):
+                    await self._refresh_mi_index()
+        return self._mi_index.get(symbol)
 
     async def _refresh_bwibbu(self) -> None:
         try:
@@ -261,6 +295,72 @@ class TWSECache:
         except Exception as exc:
             self._t86_fail_ts = time.monotonic()
             logger.warning("Failed to fetch TWSE T86 institutional flow: %s", exc)
+
+    async def _refresh_mi_index(self) -> None:
+        """Fetch latest official TWSE MI_INDEX daily closing quotes (more timely than STOCK_DAY_ALL / yfinance)."""
+        tw_tz = timezone(timedelta(hours=8))
+        today_tw = datetime.now(tw_tz).date()
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                for offset in range(10):
+                    dt = today_tw - timedelta(days=offset)
+                    if dt.weekday() >= 5:
+                        continue
+                    date_param = dt.strftime("%Y%m%d")
+                    resp = await client.get(
+                        TWSE_MI_INDEX_URL,
+                        params={"date": date_param, "type": "ALLBUT0999", "response": "json"},
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    payload = resp.json()
+                    if payload.get("stat") != "OK" or not payload.get("tables"):
+                        continue
+                    parsed: dict[str, dict[str, Any]] = {}
+                    iso_date = dt.strftime("%Y-%m-%d")
+                    for tbl in payload["tables"]:
+                        if "每日收盤行情" not in str(tbl.get("title", "")) or not tbl.get("data"):
+                            continue
+                        for row in tbl["data"]:
+                            if not isinstance(row, list) or len(row) < 11:
+                                continue
+                            code = str(row[0]).strip().upper()
+                            close = _safe_float(row[8])
+                            if not code or close is None or close <= 0:
+                                continue
+                            dir_str = str(row[9])
+                            no_compare = "X" in dir_str
+                            if no_compare:
+                                change = None
+                                prev_close = None
+                            else:
+                                sign = -1.0 if "-" in dir_str else (1.0 if "+" in dir_str else 0.0)
+                                diff_abs = _safe_float(row[10])
+                                change = round(sign * diff_abs, 4) if diff_abs is not None else None
+                                prev_close = (
+                                    round(close - change, 4)
+                                    if (change is not None and close - change > 0)
+                                    else None
+                                )
+                            parsed[code] = {
+                                "trade_date": iso_date,
+                                "name": str(row[1]).strip(),
+                                "close": close,
+                                "previous_close": prev_close,
+                                "change": change,
+                                "volume": _safe_int(row[2]),
+                                "no_compare": no_compare,
+                            }
+                    if parsed:
+                        self._mi_index = parsed
+                        self._mi_index_date = iso_date
+                        self._mi_index_ts = time.monotonic()
+                        self._mi_index_fail_ts = 0.0
+                        return
+            self._mi_index_fail_ts = time.monotonic()
+        except Exception as exc:
+            self._mi_index_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TWSE MI_INDEX daily quotes: %s", exc)
 
 
 class OvernightMacroCache:
@@ -412,22 +512,30 @@ class MarketDataProvider:
             self.twse_cache.get_t86(sym),
         )
 
-        # If not found on TWSE, check TPEX (OTC / 上櫃)
+        # If found on TWSE, fetch MI_INDEX in parallel with Yahoo Finance;
+        # otherwise check TPEX (OTC / 上櫃) in parallel with Yahoo Finance, and fall back to MI_INDEX if not TPEX.
         tpex_q: dict[str, Any] | None = None
         tpex_pe: dict[str, Any] | None = None
-        if not twse_bw and not twse_day:
-            tpex_q, tpex_pe = await asyncio.gather(
+        twse_mi: dict[str, Any] | None = None
+        if twse_bw or twse_day:
+            twse_mi, yf_data = await asyncio.gather(
+                self.twse_cache.get_mi_index(sym),
+                asyncio.to_thread(self._fetch_yfinance_sync, sym, etf),
+            )
+        else:
+            tpex_q, tpex_pe, yf_data = await asyncio.gather(
                 self.twse_cache.get_tpex_quote(sym),
                 self.twse_cache.get_tpex_pe(sym),
+                asyncio.to_thread(self._fetch_yfinance_sync, sym, etf),
             )
-
-        # Fetch Yahoo Finance data in a worker thread (yfinance is synchronous)
-        yf_data = await asyncio.to_thread(self._fetch_yfinance_sync, sym, etf)
+            if not tpex_q and not tpex_pe:
+                twse_mi = await self.twse_cache.get_mi_index(sym)
 
         name = (
             known.get("name")
             or (twse_bw.get("Name") if twse_bw else None)
             or (twse_day.get("Name") if twse_day else None)
+            or (twse_mi.get("name") if twse_mi else None)
             or (tpex_q.get("CompanyName") if tpex_q else None)
             or (tpex_pe.get("CompanyName") if tpex_pe else None)
             or yf_data.get("name")
@@ -441,7 +549,7 @@ class MarketDataProvider:
         )
         market = (
             yf_data.get("market")
-            or ("TWSE" if (twse_bw or twse_day) else ("TPEX" if (tpex_q or tpex_pe) else "TWSE/TPEX"))
+            or ("TWSE" if (twse_bw or twse_day or twse_mi) else ("TPEX" if (tpex_q or tpex_pe) else "TWSE/TPEX"))
         )
 
         # Price & change: prefer Yahoo Finance intraday/latest close, fallback to TWSE/TPEX
@@ -450,6 +558,109 @@ class MarketDataProvider:
         change = yf_data.get("change")
         change_pct = yf_data.get("change_percent")
         volume = yf_data.get("volume")
+        last_trade_date = yf_data.get("last_trade_date")
+        ma5 = yf_data.get("ma5")
+        ma20 = yf_data.get("ma20")
+        ma60 = yf_data.get("ma60")
+        return_20d = yf_data.get("return_20d")
+        return_60d = yf_data.get("return_60d")
+        rsi_14 = yf_data.get("rsi_14")
+        volatility_pct = yf_data.get("volatility_pct")
+        high_52w = yf_data.get("high_52w")
+        low_52w = yf_data.get("low_52w")
+        price_history: list[dict[str, Any]] = list(yf_data.get("price_history", []))
+
+        # Patch stale Yahoo Finance close when official TWSE MI_INDEX or TPEX OpenAPI already published
+        # a newer close (common right after Taiwan market close when yfinance emits a trailing NaN close bar).
+        official_patch: dict[str, Any] | None = None
+        patch_is_twse_mi = False
+        if twse_mi and twse_mi.get("close") is not None:
+            official_patch = twse_mi
+            patch_is_twse_mi = True
+        elif tpex_q:
+            tpex_close = _safe_float(tpex_q.get("Close"))
+            if tpex_close is not None and tpex_close > 0:
+                tpex_change = _safe_float(tpex_q.get("Change"))
+                tpex_prev = (
+                    round(tpex_close - tpex_change, 4)
+                    if (tpex_change is not None and tpex_close - tpex_change > 0)
+                    else None
+                )
+                official_patch = {
+                    "trade_date": _parse_roc_date(tpex_q.get("Date")),
+                    "close": tpex_close,
+                    "previous_close": tpex_prev,
+                    "change": tpex_change,
+                    "volume": _safe_int(tpex_q.get("TradingShares")),
+                    "no_compare": False,
+                }
+
+        mi_applied = False
+        official_applied = False
+        if official_patch and official_patch.get("close") is not None:
+            patch_date = official_patch.get("trade_date")
+            if price is None or (patch_date and (not last_trade_date or str(patch_date) > str(last_trade_date))):
+                p_close = float(official_patch["close"])
+                no_compare = bool(official_patch.get("no_compare"))
+                p_change = official_patch.get("change")
+                p_prev = official_patch.get("previous_close")
+                if not no_compare:
+                    if p_prev is None and price is not None and price > 0:
+                        p_prev = price
+                    if p_change is None and p_prev is not None:
+                        p_change = p_close - p_prev
+                price = p_close
+                prev_close = p_prev
+                change = p_change
+                change_pct = (
+                    (p_change / p_prev * 100.0)
+                    if (not no_compare and p_change is not None and p_prev and p_prev > 0)
+                    else (None if no_compare else change_pct)
+                )
+                if official_patch.get("volume") is not None:
+                    volume = official_patch["volume"]
+                if high_52w is not None and p_close > high_52w:
+                    high_52w = p_close
+                if low_52w is not None and p_close < low_52w:
+                    low_52w = p_close
+                if patch_date:
+                    last_trade_date = str(patch_date)
+                    mmdd = f"{patch_date[5:7]}/{patch_date[8:10]}" if len(str(patch_date)) >= 10 else str(patch_date)
+                    if not price_history or price_history[-1].get("date") != mmdd:
+                        price_history = (price_history + [{"date": mmdd, "close": round(p_close, 2)}])[-30:]
+                    else:
+                        price_history[-1] = {"date": mmdd, "close": round(p_close, 2)}
+
+                closes_tail: list[float] = list(yf_data.get("_closes_tail", []))
+                if closes_tail:
+                    updated_closes = closes_tail + [p_close]
+                    if len(updated_closes) >= 5:
+                        ma5 = sum(updated_closes[-5:]) / 5.0
+                    if len(updated_closes) >= 20:
+                        ma20 = sum(updated_closes[-20:]) / 20.0
+                    if len(updated_closes) >= 60:
+                        ma60 = sum(updated_closes[-60:]) / 60.0
+                    if len(updated_closes) >= 21 and updated_closes[-21] > 0:
+                        return_20d = (p_close - updated_closes[-21]) / updated_closes[-21] * 100.0
+                    if len(updated_closes) >= 61 and updated_closes[-61] > 0:
+                        return_60d = (p_close - updated_closes[-61]) / updated_closes[-61] * 100.0
+                    if len(updated_closes) >= 15:
+                        diffs = [updated_closes[i] - updated_closes[i - 1] for i in range(len(updated_closes) - 14, len(updated_closes))]
+                        avg_gain = sum(d for d in diffs if d > 0) / 14.0
+                        avg_loss = sum(-d for d in diffs if d < 0) / 14.0
+                        rsi_14 = (100.0 if avg_gain > 0 else 50.0) if avg_loss == 0 else (100.0 - 100.0 / (1.0 + avg_gain / avg_loss))
+                    if len(updated_closes) >= 20:
+                        rets = [
+                            (updated_closes[i] - updated_closes[i - 1]) / updated_closes[i - 1]
+                            for i in range(1, len(updated_closes))
+                            if updated_closes[i - 1] > 0
+                        ][-60:]
+                        if len(rets) >= 10:
+                            mean_r = sum(rets) / len(rets)
+                            var_r = sum((r - mean_r) ** 2 for r in rets) / max(len(rets) - 1, 1)
+                            volatility_pct = math.sqrt(var_r) * math.sqrt(252.0) * 100.0
+                official_applied = True
+                mi_applied = patch_is_twse_mi
 
         if price is None and twse_day:
             price = _safe_float(twse_day.get("ClosingPrice"))
@@ -497,6 +708,8 @@ class MarketDataProvider:
         sources: list[str] = []
         if twse_bw or twse_day:
             sources.append("TWSE OpenAPI")
+        if mi_applied:
+            sources.append("TWSE MI_INDEX")
         if tpex_q or tpex_pe:
             sources.append("TPEX OpenAPI")
         if yf_data.get("ok"):
@@ -507,10 +720,9 @@ class MarketDataProvider:
             market_cap = get_fallback_market_cap(sym)
         market_cap_tier = classify_market_cap_tier(market_cap, is_etf=etf)
 
-        last_trade_date = yf_data.get("last_trade_date")
         overnight_macro = (
             await self.macro_cache.get_snapshot(last_trade_date)
-            if yf_data.get("ok") and last_trade_date
+            if (yf_data.get("ok") or official_applied) and last_trade_date
             else None
         )
 
@@ -556,23 +768,21 @@ class MarketDataProvider:
             avg_volume_20d=yf_data.get("avg_volume_20d"),
             market_cap=round(market_cap, 2) if market_cap is not None else None,
             market_cap_tier=market_cap_tier,
-            ma5=round(yf_data["ma5"], 2) if yf_data.get("ma5") is not None else None,
-            ma20=round(yf_data["ma20"], 2) if yf_data.get("ma20") is not None else None,
-            ma60=round(yf_data["ma60"], 2) if yf_data.get("ma60") is not None else None,
-            return_20d=round(yf_data["return_20d"], 2) if yf_data.get("return_20d") is not None else None,
-            return_60d=round(yf_data["return_60d"], 2) if yf_data.get("return_60d") is not None else None,
-            rsi_14=round(yf_data["rsi_14"], 2) if yf_data.get("rsi_14") is not None else None,
-            volatility_pct=round(yf_data["volatility_pct"], 2)
-            if yf_data.get("volatility_pct") is not None
-            else None,
-            high_52w=round(yf_data["high_52w"], 2) if yf_data.get("high_52w") is not None else None,
-            low_52w=round(yf_data["low_52w"], 2) if yf_data.get("low_52w") is not None else None,
+            ma5=round(ma5, 2) if ma5 is not None else None,
+            ma20=round(ma20, 2) if ma20 is not None else None,
+            ma60=round(ma60, 2) if ma60 is not None else None,
+            return_20d=round(return_20d, 2) if return_20d is not None else None,
+            return_60d=round(return_60d, 2) if return_60d is not None else None,
+            rsi_14=round(rsi_14, 2) if rsi_14 is not None else None,
+            volatility_pct=round(volatility_pct, 2) if volatility_pct is not None else None,
+            high_52w=round(high_52w, 2) if high_52w is not None else None,
+            low_52w=round(low_52w, 2) if low_52w is not None else None,
             dividend_yield=round(dividend_yield, 2) if dividend_yield is not None else None,
             pb_ratio=round(pb_ratio, 2) if pb_ratio is not None else None,
             last_trade_date=last_trade_date,
             overnight_macro=overnight_macro,
             institutional_flow=institutional_flow,
-            price_history=yf_data.get("price_history", []),
+            price_history=price_history,
             data_source=" + ".join(sources) if sources else "離線/暫無即時報價",
         )
 
@@ -626,16 +836,20 @@ class MarketDataProvider:
                     if (change is not None and prev_close and prev_close > 0)
                     else None
                 )
-                latest_vol = (
-                    _safe_int(hist["Volume"].iloc[-1])
-                    if "Volume" in hist.columns
-                    else None
-                )
+                latest_vol: int | None = None
+                if "Volume" in hist.columns:
+                    # Align volume to the last valid non-NaN Close bar (guards against trailing NaN-close bars)
+                    vol_at_close = hist.loc[closes.index[-1], "Volume"]
+                    if hasattr(vol_at_close, "iloc"):
+                        vol_at_close = vol_at_close.iloc[-1]
+                    latest_vol = _safe_int(vol_at_close)
                 avg_volume_20d: int | None = None
                 if "Volume" in hist.columns:
-                    vols = hist["Volume"].dropna().tail(20)
-                    if not vols.empty:
-                        avg_volume_20d = _safe_int(vols.mean())
+                    # Align 20D average volume to valid non-NaN Close bars (excludes trailing NaN-close partial/0 bars)
+                    valid_vols = hist.loc[closes.index, "Volume"].dropna()
+                    valid_vols = valid_vols[valid_vols > 0].tail(20)
+                    if not valid_vols.empty:
+                        avg_volume_20d = _safe_int(valid_vols.mean())
 
                 ma5 = _safe_float(closes.tail(5).mean()) if len(closes) >= 5 else None
                 ma20 = _safe_float(closes.tail(20).mean()) if len(closes) >= 20 else None
@@ -808,6 +1022,7 @@ class MarketDataProvider:
                         "low_52w": low_52w,
                         "last_trade_date": last_trade_date,
                         "price_history": price_history,
+                        "_closes_tail": [float(v) for v in closes.tail(65).tolist()],
                         "pe_ratio": pe_ratio,
                         "pb_ratio": pb_ratio,
                         "dividend_yield": dividend_yield,

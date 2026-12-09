@@ -1213,3 +1213,316 @@ async def test_market_data_intraday_t86_uses_avg_volume_and_small_dy_not_scaled_
     assert quote.institutional_flow.net_volume_ratio is not None
     # Divided by ~28.8M avg_volume_20d (~-0.156), NOT 500k partial intraday volume (-9.0)
     assert -0.25 < quote.institutional_flow.net_volume_ratio < -0.10
+
+
+def test_prediction_spx_sox_divergence_favors_sox_tsm_for_tech_and_spx_for_defensive():
+    """On SPX-up / SOX+TSM-down divergence days, Taiwan tech/ETFs must follow SOX/TSM while defensives follow SPX."""
+    raw = RawFinancialMetrics()
+    divergence_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-08",
+        sp500_change_pct=0.50,
+        sox_change_pct=-1.20,
+        tsm_adr_change_pct=-1.50,
+        vix_level=21.5,
+        vix_change_pct=-4.0,
+        is_fresh_for_tw=True,
+    )
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=2130.0,
+        ma5=2130.0,
+        ma20=2130.0,
+        ma60=2130.0,
+        rsi_14=50.0,
+        volatility_pct=28.0,
+        overnight_macro=divergence_macro,
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+
+    p_tsmc = generate_prediction(base, raw, m, d)
+    p_2x = generate_prediction(
+        base.model_copy(update={"symbol": "00631L", "name": "元大台灣50正2", "sector": "槓桿型 ETF", "is_etf": True}),
+        raw,
+        m,
+        d,
+    )
+    p_etf = generate_prediction(
+        base.model_copy(update={"symbol": "0050", "name": "元大台灣50", "sector": "市值型 ETF", "is_etf": True}),
+        raw,
+        m,
+        d,
+    )
+    p_tech = generate_prediction(
+        base.model_copy(update={"symbol": "2454", "name": "聯發科", "sector": "IC 設計", "is_etf": False}),
+        raw,
+        m,
+        d,
+    )
+    p_fin = generate_prediction(
+        base.model_copy(update={"symbol": "2881", "name": "富邦金", "sector": "金融保險", "is_etf": False}),
+        raw,
+        m,
+        d,
+    )
+
+    assert p_tsmc.tomorrow is not None and p_tsmc.tomorrow.predicted_return_pct < -0.4
+    assert p_2x.tomorrow is not None and p_2x.tomorrow.predicted_return_pct < -0.4
+    assert p_etf.tomorrow is not None and p_etf.tomorrow.predicted_return_pct < -0.3
+    assert p_tech.tomorrow is not None and p_tech.tomorrow.predicted_return_pct < -0.2
+    assert p_fin.tomorrow is not None and p_fin.tomorrow.predicted_return_pct > 0.0
+
+
+@pytest.mark.asyncio
+async def test_market_data_mi_index_patches_stale_yfinance_trailing_nan_bar(monkeypatch):
+    import pandas as pd
+    from app.providers.market_data import MarketDataProvider
+
+    class TrailingNaNTicker:
+        def __init__(self, _sym: str) -> None:
+            self.info = {"shortName": "TSMC", "marketCap": 55_000_000_000_000.0}
+            self.quarterly_income_stmt = pd.DataFrame()
+
+        def history(self, **_kwargs):
+            # 25 valid bars ending 2026-12-08 plus a trailing NaN Close bar on 2026-12-09
+            idx = pd.date_range("2026-11-04", periods=26, freq="B")
+            closes = [2130.0] * 25 + [float("nan")]
+            vols = [40_000_000] * 25 + [float("nan")]
+            return pd.DataFrame(
+                {"Close": closes, "High": [2150.0] * 26, "Low": [2100.0] * 26, "Volume": vols},
+                index=idx,
+            )
+
+    monkeypatch.setattr("app.providers.market_data.yf.Ticker", TrailingNaNTicker)
+    provider = MarketDataProvider()
+
+    async def fake_bw(_sym: str):
+        return {"Code": "2330", "Name": "台積電", "PEratio": "25.0", "PBratio": "10.0", "DividendYield": "1.2"}
+
+    async def fake_none(_sym: str):
+        return None
+
+    async def fake_mi(_sym: str):
+        return {
+            "trade_date": "2026-12-09",
+            "name": "台積電",
+            "close": 2120.0,
+            "previous_close": 2130.0,
+            "change": -10.0,
+            "volume": 30_235_682,
+        }
+
+    async def fake_t86(_sym: str):
+        return {
+            "trade_date": "2026-12-09",
+            "foreign_net_shares": -3_792_683,
+            "trust_net_shares": 151_149,
+            "dealer_net_shares": 110_371,
+            "total_net_shares": -3_531_163,
+        }
+
+    async def fake_macro(_dt: str | None):
+        return None
+
+    monkeypatch.setattr(provider.twse_cache, "get_bwibbu", fake_bw)
+    monkeypatch.setattr(provider.twse_cache, "get_day_all", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_mi_index", fake_mi)
+    monkeypatch.setattr(provider.twse_cache, "get_t86", fake_t86)
+    monkeypatch.setattr(provider.macro_cache, "get_snapshot", fake_macro)
+
+    quote, _ = await provider.fetch_market_and_financials("2330")
+    assert quote.price == 2120.0
+    assert quote.previous_close == 2130.0
+    assert quote.change == -10.0
+    assert quote.volume == 30_235_682
+    assert quote.last_trade_date == "2026-12-09"
+    assert "TWSE MI_INDEX" in quote.data_source
+    assert quote.price_history[-1] == {"date": "12/09", "close": 2120.0}
+    assert quote.ma5 == 2128.0  # (4 * 2130 + 2120) / 5
+    assert quote.institutional_flow is not None
+    assert quote.institutional_flow.net_volume_ratio == round(-3_531_163 / 30_235_682, 4)
+
+    # Also verify that when MI_INDEX is unavailable, volume aligns to last valid Close bar (not trailing NaN)
+    monkeypatch.setattr(provider.twse_cache, "get_mi_index", fake_none)
+    quote_fallback, _ = await provider.fetch_market_and_financials("2330")
+    assert quote_fallback.price == 2130.0
+    assert quote_fallback.volume == 40_000_000
+
+
+@pytest.mark.asyncio
+async def test_twse_cache_mi_index_parsing(monkeypatch):
+    from app.providers.market_data import TWSECache
+
+    fake_payload = {
+        "stat": "OK",
+        "tables": [
+            {"title": "115年12月09日 價格指數", "data": []},
+            {
+                "title": "115年12月09日 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))",
+                "data": [
+                    ["2330", "台積電", "30,235,682", "117,979", "63,993,469,736", "2,110.00", "2,135.00", "2,100.00", "2,120.00", "<p style= color:green>-</p>", "10.00"],
+                    ["2345", "智邦", "5,000,000", "10,000", "8,000,000,000", "1,520.00", "1,660.00", "1,510.00", "1,660.00", "<p style= color:red>+</p>", "150.00"],
+                    ["2886", "兆豐金", "12,000,000", "5,000", "546,000,000", "45.50", "45.60", "45.40", "45.50", " ", "0.00"],
+                    ["00684R", "期元大美元指反1", "17,000", "2", "244,460", "14.38", "14.38", "14.38", "14.38", "<p>X</p>", "0.00"],
+                    ["9999", "缺價股", "0", "0", "0", "--", "--", "--", "--", " ", "0.00"],
+                ],
+            },
+        ],
+    }
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return fake_payload
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_args):
+            return False
+        async def get(self, *_args, **_kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr("app.providers.market_data.httpx.AsyncClient", FakeClient)
+    cache = TWSECache()
+    r2330 = await cache.get_mi_index("2330")
+    r2345 = await cache.get_mi_index("2345")
+    r2886 = await cache.get_mi_index("2886")
+    r00684r = await cache.get_mi_index("00684R")
+    r9999 = await cache.get_mi_index("9999")
+
+    assert r2330 is not None
+    assert r2330["close"] == 2120.0
+    assert r2330["change"] == -10.0
+    assert r2330["previous_close"] == 2130.0
+    assert r2330["volume"] == 30_235_682
+
+    assert r2345 is not None
+    assert r2345["close"] == 1660.0
+    assert r2345["change"] == 150.0
+    assert r2345["previous_close"] == 1510.0
+
+    assert r2886 is not None
+    assert r2886["close"] == 45.5
+    assert r2886["change"] == 0.0
+
+    assert r00684r is not None
+    assert r00684r["close"] == 14.38
+    assert r00684r["change"] is None
+    assert r00684r["previous_close"] is None
+    assert r00684r["no_compare"] is True
+
+    assert r9999 is None
+
+
+@pytest.mark.asyncio
+async def test_market_data_tpex_patches_stale_yfinance_and_excludes_trailing_nan_volume(monkeypatch):
+    import pandas as pd
+    from app.providers.market_data import MarketDataProvider
+
+    class TrailingNaNOTCTicker:
+        def __init__(self, sym: str) -> None:
+            self.sym = sym
+            self.info = {"shortName": "GlobalWafers", "marketCap": 250_000_000_000.0}
+            self.quarterly_income_stmt = pd.DataFrame()
+
+        def history(self, **_kwargs):
+            if self.sym.endswith(".TW"):
+                return pd.DataFrame()
+            # 25 valid bars ending 2026-12-08 plus trailing NaN Close bar on 2026-12-09 with bogus Volume=0
+            idx = pd.date_range("2026-11-04", periods=26, freq="B")
+            closes = [541.0] * 25 + [float("nan")]
+            vols = [8_000_000] * 25 + [0]
+            return pd.DataFrame(
+                {"Close": closes, "High": [550.0] * 26, "Low": [535.0] * 26, "Volume": vols},
+                index=idx,
+            )
+
+    monkeypatch.setattr("app.providers.market_data.yf.Ticker", TrailingNaNOTCTicker)
+    provider = MarketDataProvider()
+
+    async def fake_none(_sym: str):
+        return None
+
+    async def fake_tpex_q(_sym: str):
+        return {
+            "Date": "1151209",
+            "SecuritiesCompanyCode": "6488",
+            "CompanyName": "環球晶",
+            "Close": "530.00",
+            "Change": "-11.00",
+            "TradingShares": "4716000",
+        }
+
+    monkeypatch.setattr(provider.twse_cache, "get_bwibbu", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_day_all", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_t86", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_tpex_quote", fake_tpex_q)
+    monkeypatch.setattr(provider.twse_cache, "get_tpex_pe", fake_none)
+    monkeypatch.setattr(provider.macro_cache, "get_snapshot", fake_none)
+
+    quote, _ = await provider.fetch_market_and_financials("6488")
+    assert quote.price == 530.0
+    assert quote.previous_close == 541.0
+    assert quote.change == -11.0
+    assert quote.change_percent == -2.03
+    assert quote.volume == 4_716_000
+    assert quote.avg_volume_20d == 8_000_000  # Trailing NaN-close bar Volume=0 must not corrupt avg_volume_20d
+    assert quote.last_trade_date == "2026-12-09"
+    assert quote.price_history[-1] == {"date": "12/09", "close": 530.0}
+    assert quote.low_52w == 530.0
+    assert quote.volatility_pct is not None and quote.volatility_pct > 0
+
+
+@pytest.mark.asyncio
+async def test_market_data_mi_index_rescues_when_twse_openapi_unavailable(monkeypatch):
+    import pandas as pd
+    from app.providers.market_data import MarketDataProvider
+
+    class StaleTicker:
+        def __init__(self, _sym: str) -> None:
+            self.info = {"shortName": "TSMC"}
+            self.quarterly_income_stmt = pd.DataFrame()
+
+        def history(self, **_kwargs):
+            idx = pd.date_range("2026-11-04", periods=25, freq="B")
+            return pd.DataFrame(
+                {"Close": [2130.0] * 25, "High": [2150.0] * 25, "Low": [2100.0] * 25, "Volume": [35_000_000] * 25},
+                index=idx,
+            )
+
+    monkeypatch.setattr("app.providers.market_data.yf.Ticker", StaleTicker)
+    provider = MarketDataProvider()
+
+    async def fake_none(_sym: str):
+        return None
+
+    async def fake_mi(_sym: str):
+        return {
+            "trade_date": "2026-12-09",
+            "name": "台積電",
+            "close": 2120.0,
+            "previous_close": 2130.0,
+            "change": -10.0,
+            "volume": 30_235_682,
+            "no_compare": False,
+        }
+
+    # Simulate TWSE OpenAPI (BWIBBU_ALL & STOCK_DAY_ALL) both failing/unavailable
+    monkeypatch.setattr(provider.twse_cache, "get_bwibbu", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_day_all", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_t86", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_tpex_quote", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_tpex_pe", fake_none)
+    monkeypatch.setattr(provider.twse_cache, "get_mi_index", fake_mi)
+    monkeypatch.setattr(provider.macro_cache, "get_snapshot", fake_none)
+
+    quote, _ = await provider.fetch_market_and_financials("2330")
+    assert quote.price == 2120.0
+    assert quote.last_trade_date == "2026-12-09"
+    assert "TWSE MI_INDEX" in quote.data_source
