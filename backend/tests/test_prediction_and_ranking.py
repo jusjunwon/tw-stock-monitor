@@ -1526,3 +1526,159 @@ async def test_market_data_mi_index_rescues_when_twse_openapi_unavailable(monkey
     assert quote.price == 2120.0
     assert quote.last_trade_date == "2026-12-09"
     assert "TWSE MI_INDEX" in quote.data_source
+
+
+def test_prediction_cross_market_lead_lag_dedup_prevents_double_counting():
+    """When overnight US macro is fresh, a stock that already surged in Taipei on day t must be discounted vs. one that fell."""
+    raw = RawFinancialMetrics()
+    fresh_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-09",
+        sp500_change_pct=0.05,
+        sox_change_pct=2.50,
+        tsm_adr_change_pct=1.80,
+        vix_level=20.5,
+        vix_change_pct=-4.0,
+        is_fresh_for_tw=True,
+    )
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=2120.0,
+        ma5=2120.0,
+        ma20=2120.0,
+        ma60=2120.0,
+        rsi_14=50.0,
+        volatility_pct=28.0,
+        overnight_macro=fresh_macro,
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+
+    p_surged = generate_prediction(base.model_copy(update={"change_percent": 4.0}), raw, m, d)
+    p_dropped = generate_prediction(base.model_copy(update={"change_percent": -4.0}), raw, m, d)
+    assert p_surged.tomorrow is not None and p_dropped.tomorrow is not None
+    assert p_dropped.tomorrow.predicted_return_pct > p_surged.tomorrow.predicted_return_pct + 0.6
+
+
+def test_prediction_twii_60d_regime_trend_and_nan_safety():
+    """Positive broad TAIEX 60D regime trend lifts 30D forecast vs. bear regime, and NaN/Inf does not poison."""
+    import math
+
+    raw = RawFinancialMetrics()
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=2110.0,
+        ma5=2110.0,
+        ma20=2110.0,
+        ma60=2110.0,
+        rsi_14=50.0,
+        volatility_pct=28.0,
+        return_60d=5.0,
+        return_20d=2.0,
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+
+    bull_macro = OvernightMacroSnapshot(trade_date="2026-12-10", twii_return_60d=12.0, twii_return_20d=2.0, is_fresh_for_tw=False)
+    bear_macro = OvernightMacroSnapshot(trade_date="2026-12-10", twii_return_60d=-12.0, twii_return_20d=2.0, is_fresh_for_tw=False)
+    nan_macro = OvernightMacroSnapshot(trade_date="2026-12-10", twii_return_60d=float("nan"), twii_return_20d=float("inf"), is_fresh_for_tw=False)
+
+    # Keep rs_60d identical by shifting return_60d alongside twii_return_60d so we isolate the pure regime effect
+    p_bull = generate_prediction(base.model_copy(update={"return_60d": 17.0, "overnight_macro": bull_macro}), raw, m, d)
+    p_bear = generate_prediction(base.model_copy(update={"return_60d": -7.0, "overnight_macro": bear_macro}), raw, m, d)
+    p_nan = generate_prediction(base.model_copy(update={"overnight_macro": nan_macro}), raw, m, d)
+
+    assert p_bull.predicted_return_pct > p_bear.predicted_return_pct + 1.0
+    assert math.isfinite(p_nan.predicted_return_pct)
+    assert p_nan.tomorrow is not None and math.isfinite(p_nan.tomorrow.predicted_return_pct)
+    assert p_nan.short_term is not None and math.isfinite(p_nan.short_term.predicted_return_pct)
+
+
+def test_prediction_non_finite_price_history_filtered():
+    """Inf, NaN, and bool entries in price_history must be ignored so JSON serialization never crashes."""
+    import math
+
+    history = [
+        {"date": f"11/{i:02d}", "close": float("inf") if i == 10 else (float("nan") if i == 12 else (True if i == 14 else 100.0 + i * 0.5))}
+        for i in range(1, 26)
+    ]
+    quote = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=112.5,
+        price_history=history,
+    )
+    raw = RawFinancialMetrics()
+    m = analyze_financial_metrics(quote, raw)
+    d = generate_decision(quote, m, [], _make_sentiment(50.0, "中立"))
+    pred = generate_prediction(quote, raw, m, d)
+
+    assert pred.ma5 is not None and math.isfinite(pred.ma5)
+    assert pred.ma20 is not None and math.isfinite(pred.ma20)
+    assert pred.volatility_pct is not None and math.isfinite(pred.volatility_pct)
+    assert math.isfinite(pred.predicted_return_pct)
+    assert pred.tomorrow is not None and math.isfinite(pred.tomorrow.predicted_return_pct)
+    assert pred.short_term is not None and math.isfinite(pred.short_term.predicted_return_pct)
+
+
+def test_prediction_30d_drift_is_smooth_without_cliff_discontinuity():
+    """Small perturbations in inputs must not cause >0.35% cliff jumps in 30D predicted return."""
+    raw = RawFinancialMetrics()
+    base = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=100.0,
+        ma5=101.0,
+        ma20=102.0,
+        ma60=103.0,
+        rsi_14=45.0,
+        volatility_pct=25.0,
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+
+    preds = []
+    for twii60 in (-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0):
+        q = base.model_copy(
+            update={
+                "overnight_macro": OvernightMacroSnapshot(
+                    trade_date="2026-12-10", twii_return_60d=twii60, is_fresh_for_tw=False
+                )
+            }
+        )
+        preds.append(generate_prediction(q, raw, m, d).predicted_return_pct)
+
+    max_step = max(abs(preds[i] - preds[i - 1]) for i in range(1, len(preds)))
+    assert max_step < 0.35, f"Unexpected discontinuity step {max_step:.2f}% in {preds}"
+
+
+def test_prediction_bear_breakdown_suppresses_bullish_drift():
+    """Stocks in deep bear breakdown (price < ma60 * 0.95) must not receive unconditional 1D/30D bullish drift."""
+    raw = RawFinancialMetrics()
+    base = QuoteSnapshot(
+        symbol="2317",
+        name="鴻海",
+        sector="AI 伺服器與電子代工",
+        is_etf=False,
+        price=100.0,
+        ma5=100.0,
+        ma20=100.0,
+        ma60=120.0,  # price < ma60 * 0.95 -> bear breakdown
+        rsi_14=50.0,
+        volatility_pct=25.0,
+        change_percent=0.0,
+    )
+    m = analyze_financial_metrics(base, raw)
+    d = generate_decision(base, m, [], _make_sentiment(50.0, "中立"))
+    pred = generate_prediction(base, raw, m, d)
+    assert pred.tomorrow is not None and pred.tomorrow.predicted_return_pct <= 0.0
+    assert pred.predicted_return_pct <= 0.0

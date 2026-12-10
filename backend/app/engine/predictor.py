@@ -106,15 +106,15 @@ def _compute_overnight_macro_1d(quote: QuoteSnapshot) -> tuple[float, str | None
     # Taiwan tech & index ETFs are driven primarily by SOX and TSM ADR rather than broad SPX,
     # preventing sign-flip errors on SPX/SOX divergence days (e.g. SPX up while SOX/TSM down).
     if is_2x_etf:
-        w_spx, w_sox, w_tsm, w_vix = 0.08, 0.28, 0.29, -0.03
+        w_spx, w_sox, w_tsm, w_vix = 0.10, 0.29, 0.30, -0.028
     elif is_tsmc:
-        w_spx, w_sox, w_tsm, w_vix = 0.10, 0.17, 0.34, -0.015
+        w_spx, w_sox, w_tsm, w_vix = 0.08, 0.18, 0.38, -0.012
     elif quote.is_etf:
-        w_spx, w_sox, w_tsm, w_vix = 0.06, 0.17, 0.22, -0.02
+        w_spx, w_sox, w_tsm, w_vix = 0.06, 0.16, 0.22, -0.015
     elif is_defensive:
-        w_spx, w_sox, w_tsm, w_vix = 0.16, 0.02, 0.03, -0.015
+        w_spx, w_sox, w_tsm, w_vix = 0.18, 0.02, 0.03, -0.014
     else:
-        w_spx, w_sox, w_tsm, w_vix = 0.06, 0.24, 0.09, -0.02
+        w_spx, w_sox, w_tsm, w_vix = 0.02, 0.26, 0.07, -0.018
 
     contrib = 0.0
     parts: list[str] = []
@@ -197,7 +197,10 @@ def _extract_fallback_technicals(
     closes = [
         float(p["close"])
         for p in quote.price_history
-        if isinstance(p.get("close"), (int, float)) and float(p["close"]) > 0
+        if isinstance(p.get("close"), (int, float))
+        and not isinstance(p.get("close"), bool)
+        and math.isfinite(float(p["close"]))
+        and float(p["close"]) > 0
     ]
 
     if ma5 is None and len(closes) >= 5:
@@ -265,7 +268,10 @@ def generate_prediction(
         closes = [
             float(p["close"])
             for p in quote.price_history
-            if isinstance(p.get("close"), (int, float)) and float(p["close"]) > 0
+            if isinstance(p.get("close"), (int, float))
+            and not isinstance(p.get("close"), bool)
+            and math.isfinite(float(p["close"]))
+            and float(p["close"]) > 0
         ]
         if len(closes) >= 2 and closes[-2] > 0:
             chg_1d = (closes[-1] - closes[-2]) / closes[-2] * 100.0
@@ -382,20 +388,20 @@ def generate_prediction(
                 tech_contrib -= 0.40 * mom_vol_scale
                 trend_parts.append("承壓於季線之下")
 
-            # Cool extreme MA60 overextension (>15%) while avoiding premature inversion of trends
-            if dev_ma60 > 15.0:
-                tech_contrib -= min(2.2, (dev_ma60 - 15.0) * 0.11 * mr_vol_scale)
+            # Cool extreme MA60 parabolic blow-offs (>17%) without fighting healthy uptrends
+            if dev_ma60 > 17.0:
+                tech_contrib -= min(1.9, (dev_ma60 - 17.0) * 0.09 * mr_vol_scale)
                 trend_parts.append(f"正乖離季線 {dev_ma60:+.1f}% 留意漲多拉回")
-            elif dev_ma60 < -15.0 and decision.fundamental_score >= 48.0:
-                tech_contrib += min(1.8, (-dev_ma60 - 15.0) * 0.09 * mr_vol_scale)
+            elif dev_ma60 < -17.0 and decision.fundamental_score >= 48.0:
+                tech_contrib += min(1.6, (-dev_ma60 - 17.0) * 0.08 * mr_vol_scale)
                 trend_parts.append(f"負乖離季線 {dev_ma60:+.1f}% 具均值回歸契機")
 
-        # Short-term MA20 parabolic blow-off cooling (>11%)
-        if dev_ma20 > 11.0:
-            tech_contrib -= min(1.0, (dev_ma20 - 11.0) * 0.09 * mr_vol_scale)
+        # Short-term MA20 parabolic blow-off cooling (>12%)
+        if dev_ma20 > 12.0:
+            tech_contrib -= min(0.9, (dev_ma20 - 12.0) * 0.08 * mr_vol_scale)
             trend_parts.append(f"短線高於月線 {dev_ma20:+.1f}% 過熱降溫")
-        elif dev_ma20 < -11.0 and decision.fundamental_score >= 48.0:
-            tech_contrib += min(0.9, (-dev_ma20 - 11.0) * 0.08 * mr_vol_scale)
+        elif dev_ma20 < -12.0 and decision.fundamental_score >= 48.0:
+            tech_contrib += min(0.8, (-dev_ma20 - 12.0) * 0.07 * mr_vol_scale)
             trend_parts.append(f"短線低於月線 {dev_ma20:+.1f}% 超跌修復")
     elif chg_1d is not None:
         tech_contrib += _clamp(-chg_1d * 0.10, -1.0, 1.0)
@@ -404,13 +410,19 @@ def generate_prediction(
     # Volatility-Managed Relative Strength vs. TAIEX (Seeking Alpha / Jegadeesh-Titman)
     rs_contrib = 0.0
     if rs_60d is not None or rs_20d is not None:
-        raw_rs = (rs_60d or 0.0) * 0.032 + (rs_20d or 0.0) * 0.025
-        rs_contrib = _clamp(raw_rs * mom_vol_scale, -1.4, 1.6)
+        raw_rs = (rs_60d or 0.0) * 0.036 + (rs_20d or 0.0) * 0.028
+        rs_contrib = _clamp(raw_rs * mom_vol_scale, -1.5, 1.8)
         tech_contrib += rs_contrib
         if rs_contrib >= 0.55:
             trend_parts.append("相對大盤強勢領漲")
         elif rs_contrib <= -0.55:
             trend_parts.append("相對大盤動能落後")
+
+    # Asymmetric broad TAIEX 60-day regime trend: captures bull-regime continuation
+    # while capping negative drag at -0.6% to avoid turning maximally bearish at bear-market bottoms.
+    if macro is not None and _is_finite(macro.twii_return_60d):
+        twii_regime = _clamp(macro.twii_return_60d * 0.06, -0.6, 1.5)  # type: ignore[operator]
+        tech_contrib += twii_regime
 
     # RSI(14) Trend Confirmation & Extreme Reversion
     if rsi_14 is not None:
@@ -433,7 +445,7 @@ def generate_prediction(
         if inst_note:
             trend_parts.append(inst_note)
 
-    # VIX Volatility Risk Premium (contrarian 30D mean-reversion when fear spikes;
+    # VIX Volatility Risk Premium (contrarian 30D mean-reversion when fear spikes >= 20;
     # empirically positive across all 5 annual regimes 2022-2026)
     vix_lvl = macro.vix_level if (macro is not None and _is_finite(macro.vix_level)) else None
     if vix_lvl is not None:
@@ -461,10 +473,11 @@ def generate_prediction(
 
     # ── Total Predicted 30-Trading-Day Return (%) with Bayesian Shrinkage (0.78x) ──
     raw_total = (fund_contrib + val_contrib + tech_contrib + sent_contrib) * 0.78
-    # Modest long-run equity drift when fundamentals are non-bearish and not in deep bear breakdown
+    # Modest long-run equity drift (smoothly ramped to avoid cliff discontinuity at raw_total=-1.0)
     not_bear_breakdown = (ma60 is None) or (price is None) or (price >= ma60 * 0.95)
-    if price is not None and raw_total > -1.0 and decision.fundamental_score >= 48.0 and (not_bear_breakdown or (vix_lvl is not None and vix_lvl >= 24.0)):
-        raw_total += 0.85
+    if price is not None and decision.fundamental_score >= 48.0 and (not_bear_breakdown or (vix_lvl is not None and vix_lvl >= 24.0)):
+        drift_gate_30d = _clamp((raw_total + 2.0) / 2.0, 0.0, 1.0)
+        raw_total += 1.15 * drift_gate_30d
     predicted_return_pct = round(_clamp(raw_total, -18.0, 22.0), 2)
     direction = _direction_from_return(predicted_return_pct)
 
@@ -558,6 +571,7 @@ def generate_prediction(
     if macro_note:
         mr_notes.append(macro_note)
 
+    z_1d = 0.0
     if chg_1d is not None:
         z_1d = chg_1d / max(sigma_1d, 0.8)
         mr_1d += -_clamp(chg_1d * 0.06, -0.60, 0.60)
@@ -585,10 +599,19 @@ def generate_prediction(
     if inst_note:
         mr_notes.append(inst_note)
 
+    drift_1d = 0.04 if (price is not None and decision.fundamental_score >= 48.0 and not_bear_breakdown) else 0.0
     if macro_note is not None:
-        raw_1d = macro_1d + mr_1d * 0.45 + inst_score * 0.20 + sent_contrib * 0.03 + fund_contrib * 0.015
+        # Cross-market lead-lag de-duplication: US TSM ADR / SOX already prices part of Taipei's
+        # prior daytime move (`z_1d`), so subtract the calibrated overlap to avoid double-counting.
+        sym_upper = quote.symbol.upper()
+        is_def_sector = (not quote.is_etf) and any(
+            kw in (quote.sector or "") for kw in DEFENSIVE_SECTOR_KEYWORDS
+        )
+        overlap_k = 0.18 if (quote.is_etf or sym_upper == "2330") else (0.08 if is_def_sector else 0.04)
+        overlap_dedup = _clamp(z_1d * overlap_k, -0.75, 0.75)
+        raw_1d = macro_1d - overlap_dedup + mr_1d * 0.35 + inst_score * 0.20 + sent_contrib * 0.03 + fund_contrib * 0.015 + drift_1d
     else:
-        raw_1d = mr_1d * 0.38 + inst_score * 0.20 + sent_contrib * 0.03 + fund_contrib * 0.015
+        raw_1d = mr_1d * 0.38 + inst_score * 0.20 + sent_contrib * 0.03 + fund_contrib * 0.015 + drift_1d
     ret_1d = round(_clamp(raw_1d, -3.5, 3.8), 2)
     dir_1d = _direction_from_return(ret_1d, bull_thresh=1.2, mild_bull_thresh=0.35)
     p_1d, lo_1d, hi_1d = _compute_price_band(
@@ -641,8 +664,9 @@ def generate_prediction(
         + fund_contrib * 0.08
         + val_contrib * 0.05
     )
-    if price is not None and raw_5d > -0.5 and decision.fundamental_score >= 48.0:
-        raw_5d += 0.18
+    if price is not None and decision.fundamental_score >= 48.0:
+        drift_gate_5d = _clamp((raw_5d + 1.0) / 1.0, 0.0, 1.0)
+        raw_5d += 0.26 * drift_gate_5d
     ret_5d = round(_clamp(raw_5d, -8.5, 9.5), 2)
     dir_5d = _direction_from_return(ret_5d, bull_thresh=2.8, mild_bull_thresh=0.8)
     p_5d, lo_5d, hi_5d = _compute_price_band(
