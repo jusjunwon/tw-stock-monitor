@@ -6,7 +6,7 @@ import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 import yfinance as yf
@@ -117,6 +117,7 @@ class TWSECache:
         self._t86_ts: float = 0.0
         self._t86_fail_ts: float = 0.0
         self._mi_index: dict[str, dict[str, Any]] = {}
+        self._mi_index_twii: dict[str, Any] | None = None
         self._mi_index_date: str | None = None
         self._mi_index_ts: float = 0.0
         self._mi_index_fail_ts: float = 0.0
@@ -169,6 +170,13 @@ class TWSECache:
                 if self._needs_refresh(self._mi_index, self._mi_index_ts, self._mi_index_fail_ts):
                     await self._refresh_mi_index()
         return self._mi_index.get(symbol)
+
+    async def get_mi_twii(self) -> dict[str, Any] | None:
+        if self._needs_refresh(self._mi_index, self._mi_index_ts, self._mi_index_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._mi_index, self._mi_index_ts, self._mi_index_fail_ts):
+                    await self._refresh_mi_index()
+        return self._mi_index_twii
 
     async def _refresh_bwibbu(self) -> None:
         try:
@@ -317,9 +325,18 @@ class TWSECache:
                     if payload.get("stat") != "OK" or not payload.get("tables"):
                         continue
                     parsed: dict[str, dict[str, Any]] = {}
+                    twii_patch: dict[str, Any] | None = None
                     iso_date = dt.strftime("%Y-%m-%d")
                     for tbl in payload["tables"]:
-                        if "每日收盤行情" not in str(tbl.get("title", "")) or not tbl.get("data"):
+                        title = str(tbl.get("title", ""))
+                        if "價格指數(臺灣證券交易所)" in title and tbl.get("data"):
+                            for idx_row in tbl["data"]:
+                                if idx_row and "發行量加權股價指數" in str(idx_row[0]):
+                                    t_close = _safe_float(idx_row[1])
+                                    if t_close is not None and t_close > 0:
+                                        twii_patch = {"trade_date": iso_date, "close": t_close}
+                                    break
+                        if "每日收盤行情" not in title or not tbl.get("data"):
                             continue
                         for row in tbl["data"]:
                             if not isinstance(row, list) or len(row) < 11:
@@ -328,6 +345,9 @@ class TWSECache:
                             close = _safe_float(row[8])
                             if not code or close is None or close <= 0:
                                 continue
+                            open_p = _safe_float(row[5]) or close
+                            high_p = _safe_float(row[6]) or max(open_p, close)
+                            low_p = _safe_float(row[7]) or min(open_p, close)
                             dir_str = str(row[9])
                             no_compare = "X" in dir_str
                             if no_compare:
@@ -345,6 +365,9 @@ class TWSECache:
                             parsed[code] = {
                                 "trade_date": iso_date,
                                 "name": str(row[1]).strip(),
+                                "open": open_p,
+                                "high": high_p,
+                                "low": low_p,
                                 "close": close,
                                 "previous_close": prev_close,
                                 "change": change,
@@ -353,6 +376,7 @@ class TWSECache:
                             }
                     if parsed:
                         self._mi_index = parsed
+                        self._mi_index_twii = twii_patch
                         self._mi_index_date = iso_date
                         self._mi_index_ts = time.monotonic()
                         self._mi_index_fail_ts = 0.0
@@ -380,7 +404,12 @@ class OvernightMacroCache:
             return False
         return self._data is None or (now - self._ts) > self.ttl
 
-    async def get_snapshot(self, tw_last_trade_date: str | None) -> OvernightMacroSnapshot | None:
+    async def get_snapshot(
+        self,
+        tw_last_trade_date: str | None,
+        mi_twii: dict[str, Any] | None = None,
+        mi_twii_fetcher: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+    ) -> OvernightMacroSnapshot | None:
         if self._needs_refresh():
             async with self._lock:
                 if self._needs_refresh():
@@ -393,6 +422,33 @@ class OvernightMacroCache:
             and tw_last_trade_date
             and str(us_date) >= str(tw_last_trade_date)
         )
+        twii_r20 = self._data.get("twii_return_20d")
+        twii_r60 = self._data.get("twii_return_60d")
+        # Patch stale Yahoo Finance ^TWII with official TWSE MI_INDEX TAIEX close
+        # when yfinance has a trailing NaN bar right after Taiwan market close
+        # (including when the analyzed symbol is an OTC/TPEX stock that didn't fetch MI_INDEX yet).
+        yf_twii_date = self._data.get("_twii_last_date")
+        if (
+            mi_twii is None
+            and mi_twii_fetcher is not None
+            and tw_last_trade_date
+            and (not yf_twii_date or str(tw_last_trade_date) > str(yf_twii_date))
+        ):
+            try:
+                mi_twii = await mi_twii_fetcher()
+            except Exception as exc:
+                logger.debug("Lazy MI_INDEX TAIEX fetch failed: %s", exc)
+        if mi_twii and mi_twii.get("close") and mi_twii.get("trade_date"):
+            mi_close = _safe_float(mi_twii.get("close"))
+            mi_dt = str(mi_twii["trade_date"])
+            if mi_close is not None and mi_close > 0 and (not yf_twii_date or mi_dt > str(yf_twii_date)):
+                t_closes: list[float] = list(self._data.get("_twii_closes_tail", []))
+                if t_closes:
+                    updated = t_closes + [mi_close]
+                    if len(updated) >= 21 and updated[-21] > 0:
+                        twii_r20 = round((updated[-1] - updated[-21]) / updated[-21] * 100.0, 2)
+                    if len(updated) >= 61 and updated[-61] > 0:
+                        twii_r60 = round((updated[-1] - updated[-61]) / updated[-61] * 100.0, 2)
         return OvernightMacroSnapshot(
             trade_date=us_date,
             sp500_change_pct=self._data.get("sp500_change_pct"),
@@ -400,8 +456,8 @@ class OvernightMacroCache:
             tsm_adr_change_pct=self._data.get("tsm_adr_change_pct"),
             vix_level=self._data.get("vix_level"),
             vix_change_pct=self._data.get("vix_change_pct"),
-            twii_return_20d=self._data.get("twii_return_20d"),
-            twii_return_60d=self._data.get("twii_return_60d"),
+            twii_return_20d=twii_r20,
+            twii_return_60d=twii_r60,
             is_fresh_for_tw=is_fresh,
         )
 
@@ -439,6 +495,9 @@ class OvernightMacroCache:
                 twii_hist = yf.Ticker("^TWII").history(period="6mo", interval="1d", auto_adjust=False)
                 if twii_hist is not None and not twii_hist.empty:
                     t_closes = twii_hist["Close"].dropna()
+                    if not t_closes.empty:
+                        fetched["_twii_last_date"] = t_closes.index[-1].strftime("%Y-%m-%d")
+                        fetched["_twii_closes_tail"] = [float(v) for v in t_closes.tail(65).tolist()]
                     if len(t_closes) >= 21:
                         c_last = _safe_float(t_closes.iloc[-1])
                         c_20 = _safe_float(t_closes.iloc[-21])
@@ -569,6 +628,7 @@ class MarketDataProvider:
         high_52w = yf_data.get("high_52w")
         low_52w = yf_data.get("low_52w")
         price_history: list[dict[str, Any]] = list(yf_data.get("price_history", []))
+        ohlcv_history: list[dict[str, Any]] = list(yf_data.get("ohlcv_history", []))
 
         # Patch stale Yahoo Finance close when official TWSE MI_INDEX or TPEX OpenAPI already published
         # a newer close (common right after Taiwan market close when yfinance emits a trailing NaN close bar).
@@ -586,8 +646,14 @@ class MarketDataProvider:
                     if (tpex_change is not None and tpex_close - tpex_change > 0)
                     else None
                 )
+                tpex_open = _safe_float(tpex_q.get("Open")) or tpex_close
+                tpex_high = _safe_float(tpex_q.get("High")) or max(tpex_open, tpex_close)
+                tpex_low = _safe_float(tpex_q.get("Low")) or min(tpex_open, tpex_close)
                 official_patch = {
                     "trade_date": _parse_roc_date(tpex_q.get("Date")),
+                    "open": tpex_open,
+                    "high": tpex_high,
+                    "low": tpex_low,
                     "close": tpex_close,
                     "previous_close": tpex_prev,
                     "change": tpex_change,
@@ -630,6 +696,22 @@ class MarketDataProvider:
                         price_history = (price_history + [{"date": mmdd, "close": round(p_close, 2)}])[-30:]
                     else:
                         price_history[-1] = {"date": mmdd, "close": round(p_close, 2)}
+                    p_open = float(official_patch.get("open") or p_close)
+                    p_high = float(official_patch.get("high") or max(p_open, p_close))
+                    p_low = float(official_patch.get("low") or min(p_open, p_close))
+                    p_vol = float(official_patch.get("volume") or 0)
+                    patched_bar = {
+                        "date": str(patch_date)[:10],
+                        "open": round(max(0.01, p_open), 2),
+                        "high": round(max(0.01, p_high, p_open, p_close), 2),
+                        "low": round(max(0.01, min(p_low, p_open, p_close)), 2),
+                        "close": round(max(0.01, p_close), 2),
+                        "volume": max(0.0, p_vol),
+                    }
+                    if not ohlcv_history or ohlcv_history[-1].get("date") != patched_bar["date"]:
+                        ohlcv_history = (ohlcv_history + [patched_bar])[-120:]
+                    else:
+                        ohlcv_history[-1] = patched_bar
 
                 closes_tail: list[float] = list(yf_data.get("_closes_tail", []))
                 if closes_tail:
@@ -720,11 +802,18 @@ class MarketDataProvider:
             market_cap = get_fallback_market_cap(sym)
         market_cap_tier = classify_market_cap_tier(market_cap, is_etf=etf)
 
-        overnight_macro = (
-            await self.macro_cache.get_snapshot(last_trade_date)
-            if (yf_data.get("ok") or official_applied) and last_trade_date
-            else None
-        )
+        mi_twii = self.twse_cache._mi_index_twii
+        overnight_macro: OvernightMacroSnapshot | None = None
+        if (yf_data.get("ok") or official_applied) and last_trade_date:
+            try:
+                overnight_macro = await self.macro_cache.get_snapshot(
+                    last_trade_date,
+                    mi_twii=mi_twii,
+                    mi_twii_fetcher=self.twse_cache.get_mi_twii,
+                )
+            except TypeError:
+                # Backward compatibility with test monkeypatches using 1-arg fake_macro(dt)
+                overnight_macro = await self.macro_cache.get_snapshot(last_trade_date)
 
         institutional_flow: InstitutionalFlowSnapshot | None = None
         if twse_t86 and twse_t86.get("total_net_shares") is not None:
@@ -783,6 +872,7 @@ class MarketDataProvider:
             overnight_macro=overnight_macro,
             institutional_flow=institutional_flow,
             price_history=price_history,
+            ohlcv_history=ohlcv_history,
             data_source=" + ".join(sources) if sources else "離線/暫無即時報價",
         )
 
@@ -892,13 +982,37 @@ class MarketDataProvider:
                 high_52w = _safe_float(hist["High"].max()) if "High" in hist.columns else None
                 low_52w = _safe_float(hist["Low"].min()) if "Low" in hist.columns else None
 
-                # Last 30 trading days for mini chart
+                # Last 30 trading days for mini chart + last 120 OHLCV bars for Kronos K-line model
                 tail_hist = closes.tail(30)
                 last_trade_date = closes.index[-1].strftime("%Y-%m-%d")
                 price_history = [
                     {"date": idx.strftime("%m/%d"), "close": round(float(val), 2)}
                     for idx, val in tail_hist.items()
                 ]
+                ohlcv_history: list[dict[str, Any]] = []
+                valid_df = hist.loc[closes.index].tail(120)
+                has_open = "Open" in valid_df.columns
+                has_high = "High" in valid_df.columns
+                has_low = "Low" in valid_df.columns
+                has_vol = "Volume" in valid_df.columns
+                for idx, row in valid_df.iterrows():
+                    c_val = _safe_float(row["Close"])
+                    if c_val is None or c_val <= 0:
+                        continue
+                    o_val = (_safe_float(row["Open"]) if has_open else None) or c_val
+                    h_val = (_safe_float(row["High"]) if has_high else None) or max(o_val, c_val)
+                    l_val = (_safe_float(row["Low"]) if has_low else None) or min(o_val, c_val)
+                    v_val = (_safe_float(row["Volume"]) if has_vol else None) or 0.0
+                    ohlcv_history.append(
+                        {
+                            "date": idx.strftime("%Y-%m-%d"),
+                            "open": round(o_val, 2),
+                            "high": round(max(h_val, o_val, c_val), 2),
+                            "low": round(max(0.01, min(l_val, o_val, c_val)), 2),
+                            "close": round(c_val, 2),
+                            "volume": max(0.0, v_val),
+                        }
+                    )
 
                 info: dict[str, Any] = {}
                 try:
@@ -1022,6 +1136,7 @@ class MarketDataProvider:
                         "low_52w": low_52w,
                         "last_trade_date": last_trade_date,
                         "price_history": price_history,
+                        "ohlcv_history": ohlcv_history,
                         "_closes_tail": [float(v) for v in closes.tail(65).tolist()],
                         "pe_ratio": pe_ratio,
                         "pb_ratio": pb_ratio,

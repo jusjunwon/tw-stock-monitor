@@ -1734,6 +1734,81 @@ a:hover {
   line-height: 1.55;
 }
 
+.kronos-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(139, 92, 246, 0.08);
+  border: 1px solid rgba(167, 139, 250, 0.28);
+}
+
+.kronos-box-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.kronos-box-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #ddd6fe;
+}
+
+.kronos-box-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.kronos-candles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  gap: 6px;
+}
+
+.kronos-candle-cell {
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 5px;
+  text-align: center;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.kronos-candle-cell.up {
+  border-top: 2px solid #ef4444;
+}
+
+.kronos-candle-cell.down {
+  border-top: 2px solid #22c55e;
+}
+
+.kronos-candle-date {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.kronos-candle-close {
+  font-size: 13px;
+  font-weight: 700;
+  margin: 2px 0;
+}
+
+.kronos-candle-hl {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+}
+
 /* ── Large-Cap Bullish Ranking Panel ── */
 .ranking-panel {
   display: flex;

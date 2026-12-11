@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Activity, AlertTriangle, BarChart3, Clock, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
+import { Activity, AlertTriangle, BarChart3, Clock, Cpu, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
 import type { HorizonForecast, PredictionDirection, StockPrediction } from "../types";
 
 interface Props {
@@ -97,7 +97,9 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
           個股多週期股價預測：明日 / 近期 / 30日（{symbol} {name}）
         </h2>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <span className="badge badge-accent">0 Token 多因子量化預測</span>
+          <span className="badge badge-accent">
+            {prediction.kronos ? "多因子＋Kronos K線AI" : "0 Token 多因子量化預測"}
+          </span>
           <span
             className="badge"
             style={{
@@ -295,13 +297,48 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
           </div>
 
           <p className="prediction-rationale">{active.summary}</p>
+
+          {prediction.kronos && prediction.kronos.predicted_candles.length > 0 && (
+            <div className="kronos-box">
+              <div className="kronos-box-header">
+                <span className="kronos-box-title">
+                  <Cpu size={14} color="#a78bfa" aria-hidden="true" />
+                  Kronos 金融 K 線基礎模型軌跡（{prediction.kronos.model_id.split("/").pop()}）
+                </span>
+                <span className="kronos-box-meta">
+                  回看 {prediction.kronos.lookback_days} 日K · 權重 1D {(prediction.kronos.blend_weight_1d * 100).toFixed(0)}% / 5D {(prediction.kronos.blend_weight_5d * 100).toFixed(0)}%
+                </span>
+              </div>
+              <div className="kronos-candles-grid">
+                {prediction.kronos.predicted_candles.slice(0, 5).map((candle) => {
+                  const isUp = candle.close >= candle.open;
+                  return (
+                    <div key={candle.date} className={`kronos-candle-cell ${isUp ? "up" : "down"}`}>
+                      <div className="kronos-candle-date">{candle.date.slice(5)}</div>
+                      <div className={`kronos-candle-close ${isUp ? "text-up" : "text-down"}`}>
+                        {candle.close.toFixed(1)}
+                      </div>
+                      <div className="kronos-candle-hl">
+                        <span>H {candle.high.toFixed(1)}</span>
+                        <span>L {candle.low.toFixed(1)}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Right Factor Attribution */}
         <div className="prediction-factors-col">
           <div className="factors-heading">
             <BarChart3 size={15} color="#38bdf8" />
-            <span>四因子預測漲跌幅拆解</span>
+            <span>
+              {prediction.factors.length >= 5
+                ? "五因子預測漲跌幅拆解（含 Kronos AI）"
+                : "四因子預測漲跌幅拆解"}
+            </span>
           </div>
 
           <div className="factors-list">

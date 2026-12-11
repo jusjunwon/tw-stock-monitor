@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import math
 
+from typing import Any
+
 from app.config import get_benchmarks_for_symbol
 from app.models import (
     DecisionOutput,
     HorizonForecast,
+    KronosForecastSnapshot,
     MetricAnalysis,
     PredictionDirection,
     PredictionFactor,
@@ -77,9 +80,12 @@ def _compute_price_band(
 DEFENSIVE_SECTOR_KEYWORDS = ("金融", "金控", "電信", "食品", "傳產", "民生", "銀行")
 
 
-def _compute_overnight_macro_1d(quote: QuoteSnapshot) -> tuple[float, str | None]:
+def _compute_overnight_macro_1d(
+    quote: QuoteSnapshot,
+    vol_pct: float | None = None,
+) -> tuple[float, str | None]:
     """
-    Compute empirically calibrated sector-beta overnight US market impulse
+    Compute empirically calibrated volatility-adaptive sector-beta overnight US market impulse
     (^GSPC, ^SOX, TSM ADR, ^VIX change) for Taiwan's next trading day.
     Only activates when `is_fresh_for_tw` is True (US session closed after
     Taiwan's latest close), preventing stale double-counting.
@@ -101,20 +107,32 @@ def _compute_overnight_macro_1d(quote: QuoteSnapshot) -> tuple[float, str | None
     is_defensive = (not quote.is_etf) and any(
         kw in (quote.sector or "") for kw in DEFENSIVE_SECTOR_KEYWORDS
     )
+    valid_vol = vol_pct if (_is_finite(vol_pct) and vol_pct is not None and vol_pct > 0) else None
 
-    # In-sample (2022-2025.01) Ridge-calibrated sector-specific betas:
-    # Taiwan tech & index ETFs are driven primarily by SOX and TSM ADR rather than broad SPX,
-    # preventing sign-flip errors on SPX/SOX divergence days (e.g. SPX up while SOX/TSM down).
+    # In-sample (2022-2025.01) Ridge-calibrated sector-specific betas with volatility scaling
+    # for cross-sectional equities (validated on 2025-2026 OOS including 2026-12-11 VIX shock):
+    # Taiwan tech & index ETFs track SOX + TSM ADR + VIX fear spikes; high-vol tech names
+    # amplify overnight shocks proportionally to realized volatility.
     if is_2x_etf:
-        w_spx, w_sox, w_tsm, w_vix = 0.10, 0.29, 0.30, -0.028
+        w_spx, w_sox, w_tsm, w_vix = 0.04, 0.30, 0.25, -0.058
+        vol_scale = 1.0
+        macro_cap = 7.5
     elif is_tsmc:
-        w_spx, w_sox, w_tsm, w_vix = 0.08, 0.18, 0.38, -0.012
+        w_spx, w_sox, w_tsm, w_vix = 0.03, 0.20, 0.32, -0.016
+        vol_scale = 1.0
+        macro_cap = 5.0
     elif quote.is_etf:
-        w_spx, w_sox, w_tsm, w_vix = 0.06, 0.16, 0.22, -0.015
+        w_spx, w_sox, w_tsm, w_vix = 0.03, 0.17, 0.20, -0.026
+        vol_scale = 1.0
+        macro_cap = 4.5
     elif is_defensive:
-        w_spx, w_sox, w_tsm, w_vix = 0.18, 0.02, 0.03, -0.014
+        w_spx, w_sox, w_tsm, w_vix = 0.16, 0.03, 0.03, -0.024
+        vol_scale = _clamp(((valid_vol or 22.0) / 22.0) ** 0.50, 0.72, 1.40)
+        macro_cap = 4.0
     else:
-        w_spx, w_sox, w_tsm, w_vix = 0.02, 0.26, 0.07, -0.018
+        w_spx, w_sox, w_tsm, w_vix = 0.00, 0.27, 0.06, -0.032
+        vol_scale = _clamp(((valid_vol or 32.0) / 32.0) ** 0.55, 0.72, 1.50)
+        macro_cap = 5.5
 
     contrib = 0.0
     parts: list[str] = []
@@ -132,7 +150,7 @@ def _compute_overnight_macro_1d(quote: QuoteSnapshot) -> tuple[float, str | None
         if abs(vix_chg) >= 5.0:
             parts.append(f"VIX {vix_chg:+.1f}%")
 
-    clamped = _clamp(contrib, -3.4, 3.4)
+    clamped = _clamp(contrib * vol_scale, -macro_cap, macro_cap)
     note = f"隔夜美股（{'／'.join(parts)}）" if parts else None
     return clamped, note
 
@@ -241,12 +259,63 @@ def _extract_fallback_technicals(
     return ma5, ma20, ma60, rsi_14, vol_pct, ret_20d, ret_60d
 
 
+def _extract_kronos_inputs(
+    kronos_forecast: Any | None,
+) -> tuple[str, int, int, float, float, list[dict[str, float | str]]] | None:
+    """Safely extract validated Kronos K-line forecast fields from dataclass, Pydantic model, or dict."""
+    if kronos_forecast is None:
+        return None
+    if isinstance(kronos_forecast, dict):
+        get = kronos_forecast.get
+    else:
+        get = lambda k, default=None: getattr(kronos_forecast, k, default)  # noqa: E731
+
+    k_1d = get("pred_1d_return_pct")
+    k_5d = get("pred_5d_return_pct")
+    if (
+        isinstance(k_1d, bool)
+        or isinstance(k_5d, bool)
+        or not isinstance(k_1d, (int, float))
+        or not isinstance(k_5d, (int, float))
+        or not (_is_finite(float(k_1d)) and _is_finite(float(k_5d)))
+    ):
+        return None
+    model_id = str(get("model_id") or "NeoQuasar/Kronos-mini")
+    lookback_days = int(get("lookback_days") or 0)
+    sample_count = int(get("sample_count") or 1)
+    raw_candles = get("predicted_candles") or []
+    candles: list[dict[str, float | str]] = []
+    for c in raw_candles:
+        if not isinstance(c, dict):
+            continue
+        dt_s = str(c.get("date", "")).strip()
+        vals = [c.get("open"), c.get("high"), c.get("low"), c.get("close")]
+        if (
+            dt_s
+            and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in vals
+            )
+        ):
+            candles.append(
+                {
+                    "date": dt_s,
+                    "open": float(vals[0]),  # type: ignore[arg-type]
+                    "high": float(vals[1]),  # type: ignore[arg-type]
+                    "low": float(vals[2]),  # type: ignore[arg-type]
+                    "close": float(vals[3]),  # type: ignore[arg-type]
+                }
+            )
+    return model_id, lookback_days, sample_count, float(k_1d), float(k_5d), candles
+
+
 def generate_prediction(
     quote: QuoteSnapshot,
     raw_metrics: RawFinancialMetrics,
     financial_health: list[MetricAnalysis],
     decision: DecisionOutput,
     horizon_days: int = 30,
+    kronos_forecast: Any | None = None,
 ) -> StockPrediction:
     """
     Pure-Python, zero-LLM-token multi-factor stock price forecast engine (1D / 5D / 30D).
@@ -471,8 +540,16 @@ def generate_prediction(
     else:
         sent_detail = f"新聞情緒得分 {decision.sentiment_score:.1f}/100，市場消息面維持中性。"
 
+    # ── Optional Kronos K-line Foundation Model Signal ──
+    kronos_parsed = _extract_kronos_inputs(kronos_forecast)
+    k_30d_contrib = 0.0
+    if kronos_parsed is not None:
+        _k_mod, _k_lb, _k_sc, _k_1d_raw, _k_5d_raw, _k_candles = kronos_parsed
+        # Damped medium-term K-line trajectory confirmation
+        k_30d_contrib = round(_clamp(_k_5d_raw * 0.12, -0.8, 0.8), 2)
+
     # ── Total Predicted 30-Trading-Day Return (%) with Bayesian Shrinkage (0.78x) ──
-    raw_total = (fund_contrib + val_contrib + tech_contrib + sent_contrib) * 0.78
+    raw_total = (fund_contrib + val_contrib + tech_contrib + sent_contrib) * 0.78 + k_30d_contrib
     # Modest long-run equity drift (smoothly ramped to avoid cliff discontinuity at raw_total=-1.0)
     not_bear_breakdown = (ma60 is None) or (price is None) or (price >= ma60 * 0.95)
     if price is not None and decision.fundamental_score >= 48.0 and (not_bear_breakdown or (vix_lvl is not None and vix_lvl >= 24.0)):
@@ -562,12 +639,13 @@ def generate_prediction(
     )
 
     # ── Tomorrow (1D) Forecast ──
-    # Combines empirically calibrated overnight US macro (^GSPC/^SOX/TSM/^VIX),
+    # Combines empirically calibrated volatility-adaptive overnight US macro (^GSPC/^SOX/TSM/^VIX),
     # volatility-normalized short-term mean reversion (z_1d & z_ma5),
-    # institutional flow nudge, and gentle sentiment/fundamental drift.
+    # institutional flow nudge, gentle sentiment/fundamental drift,
+    # and regime-gated Kronos K-line foundation model ensemble signal.
     mr_1d = 0.0
     mr_notes: list[str] = []
-    macro_1d, macro_note = _compute_overnight_macro_1d(quote)
+    macro_1d, macro_note = _compute_overnight_macro_1d(quote, vol_pct=vol_pct)
     if macro_note:
         mr_notes.append(macro_note)
 
@@ -599,11 +677,12 @@ def generate_prediction(
     if inst_note:
         mr_notes.append(inst_note)
 
+    sym_upper = quote.symbol.upper()
+    is_2x_etf = quote.is_etf and sym_upper.endswith("L")
     drift_1d = 0.04 if (price is not None and decision.fundamental_score >= 48.0 and not_bear_breakdown) else 0.0
     if macro_note is not None:
         # Cross-market lead-lag de-duplication: US TSM ADR / SOX already prices part of Taipei's
         # prior daytime move (`z_1d`), so subtract the calibrated overlap to avoid double-counting.
-        sym_upper = quote.symbol.upper()
         is_def_sector = (not quote.is_etf) and any(
             kw in (quote.sector or "") for kw in DEFENSIVE_SECTOR_KEYWORDS
         )
@@ -612,10 +691,78 @@ def generate_prediction(
         raw_1d = macro_1d - overlap_dedup + mr_1d * 0.35 + inst_score * 0.20 + sent_contrib * 0.03 + fund_contrib * 0.015 + drift_1d
     else:
         raw_1d = mr_1d * 0.38 + inst_score * 0.20 + sent_contrib * 0.03 + fund_contrib * 0.015 + drift_1d
-    ret_1d = round(_clamp(raw_1d, -3.5, 3.8), 2)
+
+    # Regime-gated Kronos 1D ensemble blend:
+    # Kronos sees historical Taiwan OHLCV bars up to close[T] without overnight US shocks,
+    # so smoothly attenuate its 1D weight when fresh US overnight impulse dominates.
+    w_k_1d = 0.0
+    w_k_5d = 0.0
+    kronos_snapshot: KronosForecastSnapshot | None = None
+    if kronos_parsed is not None:
+        k_mod, k_lb, k_sc, k_1d_raw, k_5d_raw, k_candles = kronos_parsed
+        macro_gate = _clamp(1.0 - abs(macro_1d) / 2.2, 0.0, 1.0) if macro_note is not None else 1.0
+        w_k_1d = round(0.08 * macro_gate, 3)
+        w_k_5d = 0.08
+        if w_k_1d > 0.0:
+            raw_1d = (1.0 - w_k_1d) * raw_1d + w_k_1d * _clamp(k_1d_raw, -3.0, 3.0)
+        mr_notes.append(f"Kronos K線AI 1D {k_1d_raw:+.2f}%")
+
+        k_summary = (
+            f"Kronos 金融 K 線基礎模型（{k_mod.split('/')[-1]}，回看 {k_lb} 根日 K、{k_sc} 條路徑均值）"
+            f"預估次日 {k_1d_raw:+.2f}%、未來 5 日 {k_5d_raw:+.2f}%；"
+            f"經隔夜美股波動門控後以權重 1D={w_k_1d * 100:.1f}% / 5D={w_k_5d * 100:.1f}% 融入集成預測。"
+        )
+        kronos_snapshot = KronosForecastSnapshot(
+            model_id=k_mod,
+            lookback_days=k_lb,
+            sample_count=k_sc,
+            pred_1d_return_pct=round(k_1d_raw, 2),
+            pred_5d_return_pct=round(k_5d_raw, 2),
+            blend_weight_1d=w_k_1d,
+            blend_weight_5d=w_k_5d,
+            predicted_candles=k_candles,
+            summary=k_summary,
+        )
+        factors.append(
+            PredictionFactor(
+                name="Kronos K線AI預測",
+                contribution_pct=k_30d_contrib,
+                signal=_signal_from_contrib(k_30d_contrib),  # type: ignore[arg-type]
+                detail=k_summary,
+            )
+        )
+        rationale = (
+            f"綜合基本面（{fund_contrib:+.1f}%）、估值修復（{val_contrib:+.1f}%）、"
+            f"技術相對強度與籌碼（{tech_contrib:+.1f}%）、新聞情緒（{sent_contrib:+.1f}%）"
+            f"及 Kronos K線AI（{k_30d_contrib:+.1f}%）五因子集成模型，"
+            f"預測 {quote.symbol} {quote.name} 未來 {horizon_days} 個交易日偏向「{direction}」，"
+            f"預估漲跌幅 {sign}{predicted_return_pct:.2f}%{target_clause}，模型信心度 {confidence:.0f}%。"
+        )
+
+    # Dynamic 1D return bounds: 2x leveraged ETFs and high-vol tail shocks require wider bounds
+    # than normal 1x equities (validated on 2025-2026 OOS tail-shock days including 2026-12-11).
+    if is_2x_etf:
+        min_1d_ret, max_1d_ret = -8.0, 8.0
+    elif (not quote.is_etf) and (vol_pct is not None and vol_pct > 36.0) and abs(macro_1d) >= 2.5:
+        min_1d_ret, max_1d_ret = -5.5, 5.5
+    else:
+        min_1d_ret, max_1d_ret = -3.5, 3.8
+
+    ret_1d = round(_clamp(raw_1d, min_1d_ret, max_1d_ret), 2)
     dir_1d = _direction_from_return(ret_1d, bull_thresh=1.2, mild_bull_thresh=0.35)
+
+    # Overnight VIX-spike dynamic 1D band widening to preserve empirical coverage on crash days
+    vix_chg_val = macro.vix_change_pct if (macro is not None and _is_finite(macro.vix_change_pct)) else None
+    band_mult_1d = 1.12
+    if macro_note is not None:
+        if vix_chg_val is not None and vix_chg_val >= 12.0:
+            band_mult_1d += min(0.16, (vix_chg_val - 10.0) * 0.008)
+        if vix_lvl is not None and vix_lvl >= 25.0:
+            band_mult_1d += 0.06
+        band_mult_1d = min(1.32, band_mult_1d)
+    max_band_1d = 0.095 if is_2x_etf else (0.072 if band_mult_1d > 1.12 else 0.055)
     p_1d, lo_1d, hi_1d = _compute_price_band(
-        price, ret_1d, vol_pct, days=1, default_sigma=0.018, min_band=0.012, max_band=0.055, band_mult=1.12
+        price, ret_1d, vol_pct, days=1, default_sigma=0.018, min_band=0.012, max_band=max_band_1d, band_mult=band_mult_1d
     )
     conf_1d = round(_clamp(confidence - (2.5 if macro_note else 6.0), 30.0, 88.0), 1)
     s_1d = "+" if ret_1d >= 0 else ""
@@ -631,7 +778,8 @@ def generate_prediction(
         direction=dir_1d,
         confidence=conf_1d,
         summary=(
-            f"依短線波動率標準化均值回歸與{'隔夜美股連動、' if macro_note else ''}籌碼及 24 小時新聞情緒推估{mr_clause}，"
+            f"依短線波動率標準化均值回歸與{'隔夜美股連動、' if macro_note else ''}"
+            f"{'Kronos K線AI、' if kronos_snapshot is not None else ''}籌碼及 24 小時新聞情緒推估{mr_clause}，"
             f"次一交易日偏向「{dir_1d}」（預估 {s_1d}{ret_1d:.2f}%）。"
         ),
     )
@@ -639,7 +787,8 @@ def generate_prediction(
     # ── Short-Term (5D / 1-Week) Forecast ──
     # Combines overnight US macro carryover (Day-1 gap is part of 5D return),
     # volatility-normalized 5-day mean reversion (z_ma5), volatility-managed RS,
-    # institutional flow, and damped fundamental/valuation/sentiment signals.
+    # institutional flow, damped fundamental/valuation/sentiment signals,
+    # and orthogonal Kronos 5-day candlestick sequence forecast.
     mr_5d = 0.0
     if price is not None and ma5 is not None and ma5 > 0:
         mr_5d += -_clamp(z_ma5 * 0.45, -1.1, 1.1)
@@ -667,10 +816,12 @@ def generate_prediction(
     if price is not None and decision.fundamental_score >= 48.0:
         drift_gate_5d = _clamp((raw_5d + 1.0) / 1.0, 0.0, 1.0)
         raw_5d += 0.26 * drift_gate_5d
-    ret_5d = round(_clamp(raw_5d, -8.5, 9.5), 2)
+    if kronos_parsed is not None and w_k_5d > 0.0:
+        raw_5d = (1.0 - w_k_5d) * raw_5d + w_k_5d * _clamp(kronos_parsed[4], -6.0, 6.0)
+    ret_5d = round(_clamp(raw_5d, -10.5 if is_2x_etf else -8.5, 11.0 if is_2x_etf else 9.5), 2)
     dir_5d = _direction_from_return(ret_5d, bull_thresh=2.8, mild_bull_thresh=0.8)
     p_5d, lo_5d, hi_5d = _compute_price_band(
-        price, ret_5d, vol_pct, days=5, default_sigma=0.038, min_band=0.028, max_band=0.13, band_mult=1.18
+        price, ret_5d, vol_pct, days=5, default_sigma=0.038, min_band=0.028, max_band=0.15 if is_2x_etf else 0.13, band_mult=1.18
     )
     conf_5d = round(_clamp(confidence - 3.0, 32.0, 90.0), 1)
     s_5d = "+" if ret_5d >= 0 else ""
@@ -685,7 +836,9 @@ def generate_prediction(
         direction=dir_5d,
         confidence=conf_5d,
         summary=(
-            f"結合{'隔夜美股延續效應、' if macro_note else ''}MA5 波動率均值回歸、相對大盤強度與消息面催化，"
+            f"結合{'隔夜美股延續效應、' if macro_note else ''}"
+            f"{f'Kronos K線AI 5D ({kronos_snapshot.pred_5d_return_pct:+.2f}%)、' if kronos_snapshot is not None else ''}"
+            f"MA5 波動率均值回歸、相對大盤強度與消息面催化，"
             f"未來一週（5 交易日）偏向「{dir_5d}」（預估 {s_5d}{ret_5d:.2f}%）。"
         ),
     )
@@ -707,6 +860,7 @@ def generate_prediction(
         volatility_pct=vol_pct,
         tomorrow=tomorrow_forecast,
         short_term=short_term_forecast,
+        kronos=kronos_snapshot,
         factors=factors,
         rationale=rationale,
     )

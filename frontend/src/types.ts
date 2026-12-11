@@ -156,6 +156,26 @@ export interface HorizonForecast {
   summary: string;
 }
 
+export interface KronosPredictedCandle {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface KronosForecastSnapshot {
+  model_id: string;
+  lookback_days: number;
+  sample_count: number;
+  pred_1d_return_pct: number;
+  pred_5d_return_pct: number;
+  blend_weight_1d: number;
+  blend_weight_5d: number;
+  predicted_candles: KronosPredictedCandle[];
+  summary: string;
+}
+
 export interface StockPrediction {
   horizon_days: number;
   current_price: number | null;
@@ -173,6 +193,7 @@ export interface StockPrediction {
   volatility_pct: number | null;
   tomorrow?: HorizonForecast | null;
   short_term?: HorizonForecast | null;
+  kronos?: KronosForecastSnapshot | null;
   factors: PredictionFactor[];
   rationale: string;
   disclaimer: string;

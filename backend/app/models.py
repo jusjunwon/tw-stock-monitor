@@ -84,6 +84,7 @@ class QuoteSnapshot(BaseModel):
     overnight_macro: OvernightMacroSnapshot | None = None
     institutional_flow: InstitutionalFlowSnapshot | None = None
     price_history: list[dict[str, float | str]] = Field(default_factory=list)
+    ohlcv_history: list[dict[str, float | str]] = Field(default_factory=list)
     data_source: str = ""
 
 
@@ -183,6 +184,18 @@ class HorizonForecast(BaseModel):
     summary: str
 
 
+class KronosForecastSnapshot(BaseModel):
+    model_id: str
+    lookback_days: int
+    sample_count: int
+    pred_1d_return_pct: float
+    pred_5d_return_pct: float
+    blend_weight_1d: float
+    blend_weight_5d: float
+    predicted_candles: list[dict[str, float | str]] = Field(default_factory=list)
+    summary: str
+
+
 class StockPrediction(BaseModel):
     horizon_days: int = 30
     current_price: float | None = None
@@ -200,11 +213,12 @@ class StockPrediction(BaseModel):
     volatility_pct: float | None = None
     tomorrow: HorizonForecast | None = None
     short_term: HorizonForecast | None = None
+    kronos: KronosForecastSnapshot | None = None
     factors: list[PredictionFactor] = Field(default_factory=list)
     rationale: str
     disclaimer: str = (
-        "本預測由本地多因子量化模型（基本面＋多維估值＋均線/相對強度/籌碼＋隔夜美股與新聞情緒）即時運算，"
-        "不消耗 LLM Token，僅供研究參考，不構成任何投資買賣建議。"
+        "本預測由本地多因子量化模型（基本面＋多維估值＋均線/相對強度/籌碼＋隔夜美股＋新聞情緒＋Kronos K線基礎模型）即時運算，"
+        "不消耗外部 LLM API Token，僅供研究參考，不構成任何投資買賣建議。"
     )
 
 

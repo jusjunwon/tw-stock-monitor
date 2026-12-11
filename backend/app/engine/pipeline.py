@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from typing import Literal
 
 from app.database import MonitorDatabase, utc_now_iso
 from app.engine.analyzer import analyze_financial_metrics
 from app.engine.decision import generate_decision
+from app.engine.kronos_model import KronosEngine, get_kronos_engine
 from app.engine.predictor import generate_prediction
 from app.engine.sentiment import aggregate_sentiment
 from app.models import PipelineStepLog, StockAnalysisReport
 from app.providers.market_data import MarketDataProvider, validate_tw_symbol
 from app.providers.news_provider import NewsProvider
+
+logger = logging.getLogger(__name__)
 
 
 class AnalysisPipeline:
@@ -19,10 +24,12 @@ class AnalysisPipeline:
         db: MonitorDatabase,
         market_provider: MarketDataProvider | None = None,
         news_provider: NewsProvider | None = None,
+        kronos_engine: KronosEngine | None = None,
     ) -> None:
         self.db = db
         self.market_provider = market_provider or MarketDataProvider()
         self.news_provider = news_provider or NewsProvider()
+        self.kronos_engine = kronos_engine or get_kronos_engine()
 
     async def run(
         self,
@@ -88,12 +95,29 @@ class AnalysisPipeline:
             )
         )
 
-        # ── Step 4: 決策輸出與股價預測（60% 基本面 + 40% 情緒面 + 30日目標價預測） ──
+        # ── Step 4: 決策輸出與股價預測（60% 基本面 + 40% 情緒面 + 多因子與 Kronos K線AI 集成預測） ──
         t6 = time.perf_counter()
         decision = generate_decision(quote, financial_health, news, sentiment_summary)
-        prediction = generate_prediction(quote, raw_metrics, financial_health, decision)
+        kronos_res = None
+        if quote.ohlcv_history and len(quote.ohlcv_history) >= 20 and self.kronos_engine.is_enabled():
+            try:
+                kronos_res = await asyncio.to_thread(
+                    self.kronos_engine.forecast_from_ohlcv_records,
+                    sym,
+                    quote.ohlcv_history,
+                )
+            except Exception as exc:
+                logger.warning("Kronos inference skipped for %s: %s", sym, exc)
+        prediction = generate_prediction(
+            quote, raw_metrics, financial_health, decision, kronos_forecast=kronos_res
+        )
         t7 = time.perf_counter()
         pred_sign = "+" if prediction.predicted_return_pct >= 0 else ""
+        kronos_note = (
+            f"；已融合 Kronos K線AI（1D {prediction.kronos.pred_1d_return_pct:+.2f}% / 5D {prediction.kronos.pred_5d_return_pct:+.2f}%）"
+            if prediction.kronos is not None
+            else ""
+        )
         steps.append(
             PipelineStepLog(
                 step=4,
@@ -103,7 +127,7 @@ class AnalysisPipeline:
                 detail=(
                     f"基本面 {decision.fundamental_score} 分 (60%) ＋ 情緒面 {decision.sentiment_score} 分 (40%) "
                     f"= 綜合 {decision.composite_score} 分 → 建議「{decision.action}」；"
-                    f"30 日多因子預測 {pred_sign}{prediction.predicted_return_pct:.2f}%（{prediction.direction}）。"
+                    f"30 日多因子預測 {pred_sign}{prediction.predicted_return_pct:.2f}%（{prediction.direction}）{kronos_note}。"
                 ),
             )
         )
