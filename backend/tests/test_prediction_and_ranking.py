@@ -1682,3 +1682,288 @@ def test_prediction_bear_breakdown_suppresses_bullish_drift():
     pred = generate_prediction(base, raw, m, d)
     assert pred.tomorrow is not None and pred.tomorrow.predicted_return_pct <= 0.0
     assert pred.predicted_return_pct <= 0.0
+
+
+def test_central_bank_rate_hike_nim_vs_duration_and_2x_volatility_drag():
+    """CBC rate hike + high US 10Y yield lifts bank NIM while penalizing 2x leveraged ETFs & high-PE duration."""
+    import math
+
+    rate_hike_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-17",
+        us_10y_yield=4.95,
+        us_10y_change_bp=14.0,
+        us_10y_20d_change_bp=-5.0,
+        us_10y_60d_change_bp=6.0,
+        us_3m_yield=4.28,
+        us_3m_60d_change_bp=22.0,
+        usd_twd=33.12,
+        usd_twd_change_pct=0.45,
+        usd_twd_20d_change_pct=0.85,
+        tw_policy_rate_pct=2.125,
+        cbc_rate_change_bp=12.5,
+        is_fresh_for_tw=True,
+    )
+
+    # 1. Financial holding (2881) gains NIM boost in Factor 2 & positive CBC transmission
+    fin_base = QuoteSnapshot(
+        symbol="2881",
+        name="富邦金",
+        sector="金融保險",
+        is_etf=False,
+        price=130.5,
+        ma5=128.0,
+        ma20=130.0,
+        ma60=132.0,
+        rsi_14=50.0,
+        volatility_pct=28.0,
+    )
+    fin_raw = RawFinancialMetrics(eps=8.0, gross_margin=38.0, pe_ratio=12.1, revenue_yoy=10.0, revenue_qoq=5.0)
+    fin_m = analyze_financial_metrics(fin_base, fin_raw)
+    fin_d = generate_decision(fin_base, fin_m, [], _make_sentiment(55.0, "中立"))
+    p_fin_no_rate = generate_prediction(fin_base, fin_raw, fin_m, fin_d)
+    p_fin_hike = generate_prediction(
+        fin_base.model_copy(update={"overnight_macro": rate_hike_macro}),
+        fin_raw,
+        fin_m,
+        fin_d,
+    )
+    assert p_fin_hike.macro_rate_summary is not None
+    assert "2.125%" in p_fin_hike.macro_rate_summary
+    assert "存放款利差 (NIM)" in p_fin_hike.macro_rate_summary
+    assert p_fin_hike.factors[1].contribution_pct > p_fin_no_rate.factors[1].contribution_pct + 0.3
+
+    # 2. High-volatility 2x Leveraged ETF (00631L) incurs excess volatility decay + rate financing drag
+    etf_2x = QuoteSnapshot(
+        symbol="00631L",
+        name="元大台灣50正2",
+        sector="槓桿型 ETF (2X)",
+        is_etf=True,
+        price=23.74,
+        ma5=23.0,
+        ma20=24.5,
+        ma60=28.0,
+        rsi_14=46.0,
+        volatility_pct=92.0,
+    )
+    etf_raw = RawFinancialMetrics(pe_ratio=17.6, revenue_yoy=30.0, revenue_qoq=-15.0)
+    etf_m = analyze_financial_metrics(etf_2x, etf_raw)
+    etf_d = generate_decision(etf_2x, etf_m, [], _make_sentiment(50.0, "中立"))
+    p_2x_low_vol = generate_prediction(
+        etf_2x.model_copy(update={"volatility_pct": 30.0}), etf_raw, etf_m, etf_d
+    )
+    p_2x_hike = generate_prediction(
+        etf_2x.model_copy(update={"overnight_macro": rate_hike_macro}), etf_raw, etf_m, etf_d
+    )
+    assert "2倍槓桿波動耗損與融資成本" in p_2x_hike.trend_signal
+    assert p_2x_hike.predicted_return_pct < p_2x_low_vol.predicted_return_pct - 1.5
+    assert p_2x_hike.tomorrow is not None
+    assert "美債10Y +14bp" in p_2x_hike.tomorrow.summary
+
+    # 3. High-P/E tech stock faces DCF discount-rate valuation compression and yield-spike drag
+    tech_q = QuoteSnapshot(
+        symbol="2454",
+        name="聯發科",
+        sector="IC 設計",
+        is_etf=False,
+        price=3610.0,
+        ma5=3550.0,
+        ma20=3700.0,
+        ma60=3900.0,
+        rsi_14=48.0,
+        volatility_pct=45.0,
+    )
+    tech_raw = RawFinancialMetrics(eps=62.0, gross_margin=47.0, pe_ratio=28.0, revenue_yoy=18.0, revenue_qoq=10.0)
+    tech_m = analyze_financial_metrics(tech_q, tech_raw)
+    tech_d = generate_decision(tech_q, tech_m, [], _make_sentiment(50.0, "中立"))
+    p_tech_base = generate_prediction(tech_q, tech_raw, tech_m, tech_d)
+    severe_spike_macro = rate_hike_macro.model_copy(
+        update={"us_10y_20d_change_bp": 42.0, "us_10y_60d_change_bp": 75.0, "usd_twd_20d_change_pct": 2.4}
+    )
+    p_tech_spike = generate_prediction(
+        tech_q.model_copy(update={"overnight_macro": severe_spike_macro}), tech_raw, tech_m, tech_d
+    )
+    assert p_tech_spike.predicted_return_pct < p_tech_base.predicted_return_pct - 1.2
+
+    # 4. Non-finite / bool poison test across all new rate/FX and MOPS revenue fields
+    poison_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-17",
+        us_10y_yield=float("nan"),
+        us_10y_change_bp=float("inf"),
+        us_10y_20d_change_bp=float("-inf"),
+        us_10y_60d_change_bp=float("nan"),
+        usd_twd_20d_change_pct=float("nan"),
+        tw_policy_rate_pct=float("nan"),
+        cbc_rate_change_bp=float("inf"),
+        is_fresh_for_tw=True,
+    )
+    poison_raw = tech_raw.model_copy(
+        update={
+            "monthly_revenue_yoy": float("nan"),
+            "monthly_revenue_mom": float("inf"),
+            "cumulative_revenue_yoy": float("-inf"),
+        }
+    )
+    p_poison = generate_prediction(
+        tech_q.model_copy(update={"overnight_macro": poison_macro}), poison_raw, tech_m, tech_d
+    )
+    assert math.isfinite(p_poison.predicted_return_pct)
+    assert p_poison.tomorrow is not None and math.isfinite(p_poison.tomorrow.predicted_return_pct)
+    assert p_poison.short_term is not None and math.isfinite(p_poison.short_term.predicted_return_pct)
+
+
+def test_mops_monthly_revenue_pead_and_value_trap_guard():
+    """Official MOPS monthly revenue acceleration lifts Factor 1, while low-margin falling knives trigger Factor 2 value-trap damping."""
+    q_growth = QuoteSnapshot(
+        symbol="2454",
+        name="聯發科",
+        sector="IC 設計",
+        is_etf=False,
+        price=3610.0,
+        ma5=3500.0,
+        ma20=3650.0,
+        ma60=3800.0,
+        rsi_14=50.0,
+        volatility_pct=40.0,
+    )
+    raw_base = RawFinancialMetrics(eps=62.0, gross_margin=47.0, pe_ratio=22.0, revenue_yoy=18.3, revenue_qoq=10.4)
+    raw_accel = raw_base.model_copy(
+        update={
+            "monthly_revenue_ym": "2026-11",
+            "monthly_revenue_yoy": 52.48,
+            "monthly_revenue_mom": 29.95,
+            "monthly_revenue_note": "AI加速器ASIC首度大幅放量",
+        }
+    )
+    raw_decel = raw_base.model_copy(
+        update={
+            "monthly_revenue_ym": "2026-11",
+            "monthly_revenue_yoy": -8.5,
+            "monthly_revenue_mom": -15.2,
+        }
+    )
+    m = analyze_financial_metrics(q_growth, raw_base)
+    d = generate_decision(q_growth, m, [], _make_sentiment(55.0, "中立"))
+    p_accel = generate_prediction(q_growth, raw_accel, m, d)
+    p_decel = generate_prediction(q_growth, raw_decel, m, d)
+    assert p_accel.factors[0].contribution_pct > p_decel.factors[0].contribution_pct + 1.2
+    assert "2026-11 單月營收" in p_accel.factors[0].detail
+
+    # Value-Trap Guard: 3231 with cheap P/E (9.6x vs 17x ref) but weak gross margin (5.6% < 6.8% low),
+    # price < MA20 < MA60, and heavy foreign institutional selling (-22% of volume)
+    trap_quote = QuoteSnapshot(
+        symbol="3231",
+        name="緯創",
+        sector="AI 伺服器",
+        is_etf=False,
+        price=144.0,
+        volume=44_000_000,
+        avg_volume_20d=40_000_000,
+        ma5=144.7,
+        ma20=156.0,
+        ma60=172.0,
+        rsi_14=32.0,
+        volatility_pct=50.0,
+        institutional_flow=InstitutionalFlowSnapshot(
+            trade_date="2026-12-17",
+            foreign_net_shares=-11_500_000,
+            trust_net_shares=1_300_000,
+            total_net_shares=-9_740_000,
+            net_volume_ratio=-0.221,
+        ),
+    )
+    healthy_quote = trap_quote.model_copy(
+        update={
+            "price": 162.0,
+            "ma5": 160.0,
+            "ma20": 156.0,
+            "ma60": 150.0,
+            "institutional_flow": None,
+        }
+    )
+    trap_raw = RawFinancialMetrics(eps=8.0, gross_margin=5.6, pe_ratio=9.6, revenue_yoy=25.0, revenue_qoq=8.0)
+    healthy_raw = trap_raw.model_copy(update={"gross_margin": 8.4})
+    m_trap = analyze_financial_metrics(trap_quote, trap_raw)
+    d_trap = generate_decision(trap_quote, m_trap, [], _make_sentiment(50.0, "中立"))
+    m_hlth = analyze_financial_metrics(healthy_quote, healthy_raw)
+    d_hlth = generate_decision(healthy_quote, m_hlth, [], _make_sentiment(50.0, "中立"))
+
+    p_trap = generate_prediction(trap_quote, trap_raw, m_trap, d_trap)
+    p_hlth = generate_prediction(healthy_quote, healthy_raw, m_hlth, d_hlth)
+    assert p_trap.factors[1].contribution_pct < p_hlth.factors[1].contribution_pct * 0.65
+    assert "價值陷阱" in p_trap.factors[1].detail
+    assert "外資賣超佔量" in p_trap.trend_signal
+
+
+@pytest.mark.asyncio
+async def test_market_data_mops_monthly_revenue_enrichment(monkeypatch):
+    from app.providers.market_data import TWSECache, _parse_roc_ym
+
+    assert _parse_roc_ym("11511") == "2026-11"
+    assert _parse_roc_ym("invalid") is None
+
+    fake_rev_rows = [
+        {
+            "出表日期": "1151216",
+            "資料年月": "11511",
+            "公司代號": "2454",
+            "公司名稱": "聯發科",
+            "營業收入-上月比較增減(%)": "29.9486",
+            "營業收入-去年同月增減(%)": "52.4768",
+            "累計營業收入-前期比較增減(%)": "9.4037",
+            "備註": "主要因資料中心AI加速器ASIC營收首度大幅放量。",
+        }
+    ]
+
+    class FakeResp:
+        status_code = 200
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return fake_rev_rows
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_args):
+            return False
+        async def get(self, *_args, **_kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr("app.providers.market_data.httpx.AsyncClient", FakeClient)
+    cache = TWSECache()
+    rev = await cache.get_twse_monthly_rev("2454")
+    assert rev is not None
+    assert _parse_roc_ym(rev["資料年月"]) == "2026-11"
+    assert round(float(rev["營業收入-去年同月增減(%)"]), 2) == 52.48
+
+
+@pytest.mark.asyncio
+async def test_overnight_macro_cache_drops_lagging_1d_series_at_us_open(monkeypatch):
+    import pandas as pd
+    from app.providers.market_data import OvernightMacroCache
+
+    class SkewedMacroTicker:
+        def __init__(self, sym: str) -> None:
+            self.sym = sym
+
+        def history(self, **_kwargs):
+            if self.sym == "TSM":
+                # TSM already ticked on 2026-12-17 (+3.0%)
+                idx = pd.to_datetime(["2026-12-16", "2026-12-17"])
+                return pd.DataFrame({"Close": [330.0, 339.9]}, index=idx)
+            if self.sym == "^SOX":
+                # ^SOX delayed feed still shows 2026-12-16 (+6.0%) -> MUST NOT be mixed into 2026-12-17!
+                idx = pd.to_datetime(["2026-12-15", "2026-12-16"])
+                return pd.DataFrame({"Close": [8800.0, 9328.0]}, index=idx)
+            return pd.DataFrame()
+
+    monkeypatch.setattr("app.providers.market_data.yf.Ticker", SkewedMacroTicker)
+    cache = OvernightMacroCache()
+    snap = await cache.get_snapshot("2026-12-17")
+    assert snap is not None
+    assert snap.trade_date == "2026-12-17"
+    assert snap.is_fresh_for_tw is True
+    assert snap.tsm_adr_change_pct == 3.0
+    assert snap.sox_change_pct is None  # Stale 2026-12-16 SOX 1D move safely dropped!

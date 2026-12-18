@@ -1661,6 +1661,20 @@ a:hover {
   line-height: 1.65;
 }
 
+.macro-rate-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.09);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  font-size: 12px;
+  color: #fde68a;
+  line-height: 1.55;
+}
+
 .prediction-factors-col {
   display: flex;
   flex-direction: column;

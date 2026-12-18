@@ -194,6 +194,7 @@ export interface StockPrediction {
   tomorrow?: HorizonForecast | null;
   short_term?: HorizonForecast | null;
   kronos?: KronosForecastSnapshot | null;
+  macro_rate_summary?: string | null;
   factors: PredictionFactor[];
   rationale: string;
   disclaimer: string;

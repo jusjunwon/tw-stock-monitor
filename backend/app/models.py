@@ -42,6 +42,17 @@ class OvernightMacroSnapshot(BaseModel):
     vix_change_pct: float | None = None
     twii_return_20d: float | None = None
     twii_return_60d: float | None = None
+    us_10y_yield: float | None = None  # ^TNX (%)
+    us_10y_change_bp: float | None = None  # 1D yield change (bps)
+    us_10y_20d_change_bp: float | None = None  # 20D yield velocity (bps)
+    us_10y_60d_change_bp: float | None = None  # 60D yield velocity (bps)
+    us_3m_yield: float | None = None  # ^IRX 13-week T-bill (%)
+    us_3m_60d_change_bp: float | None = None  # 60D short-rate velocity (bps)
+    usd_twd: float | None = None  # TWD=X spot FX
+    usd_twd_change_pct: float | None = None  # 1D % (+ = TWD depreciation)
+    usd_twd_20d_change_pct: float | None = None  # 20D % (+ = FINI outflow pressure)
+    tw_policy_rate_pct: float | None = None  # Taiwan CBC rediscount rate (%)
+    cbc_rate_change_bp: float | None = None  # Active CBC rate hike/cut impulse (bps)
     is_fresh_for_tw: bool = False  # True iff US trade_date >= TW last_trade_date
 
 
@@ -94,6 +105,11 @@ class RawFinancialMetrics(BaseModel):
     pe_ratio: float | None = None
     revenue_yoy: float | None = None  # percentage, e.g. 24.3
     revenue_qoq: float | None = None  # percentage, e.g. 8.1
+    monthly_revenue_ym: str | None = None  # YYYY-MM from official MOPS t187ap05
+    monthly_revenue_yoy: float | None = None  # Official single-month revenue YoY (%)
+    monthly_revenue_mom: float | None = None  # Official single-month revenue MoM (%)
+    cumulative_revenue_yoy: float | None = None  # Official YTD cumulative revenue YoY (%)
+    monthly_revenue_note: str = ""  # Official MOPS revenue change commentary
     eps_period: str = "近四季累計 (TTM)"
     margin_period: str = "最新季度財報"
     yoy_label: str = "營收年增率 (YoY)"
@@ -214,10 +230,11 @@ class StockPrediction(BaseModel):
     tomorrow: HorizonForecast | None = None
     short_term: HorizonForecast | None = None
     kronos: KronosForecastSnapshot | None = None
+    macro_rate_summary: str | None = None
     factors: list[PredictionFactor] = Field(default_factory=list)
     rationale: str
     disclaimer: str = (
-        "本預測由本地多因子量化模型（基本面＋多維估值＋均線/相對強度/籌碼＋隔夜美股＋新聞情緒＋Kronos K線基礎模型）即時運算，"
+        "本預測由本地多因子量化模型（基本面與每月營收動能＋央行利率/DCF多維估值＋均線/相對強度/法人籌碼＋隔夜美股與債匯連動＋專家/法說新聞情緒＋Kronos K線基礎模型）即時運算，"
         "不消耗外部 LLM API Token，僅供研究參考，不構成任何投資買賣建議。"
     )
 

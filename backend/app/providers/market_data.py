@@ -12,6 +12,8 @@ import httpx
 import yfinance as yf
 
 from app.config import (
+    CBC_LAST_RATE_CHANGE_BP,
+    CBC_POLICY_RATE_PCT,
     KNOWN_TICKERS,
     classify_market_cap_tier,
     get_fallback_market_cap,
@@ -30,10 +32,12 @@ TW_SYMBOL_PATTERN = re.compile(r"^[0-9]{4,6}[A-Z]?$")
 
 TWSE_BWIBBU_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TWSE_STOCK_DAY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+TWSE_MONTHLY_REV_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
 TWSE_MI_INDEX_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 TWSE_T86_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
 TPEX_QUOTES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
 TPEX_PERATIO_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+TPEX_MONTHLY_REV_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
@@ -94,6 +98,19 @@ def _parse_roc_date(val: Any) -> str | None:
     return None
 
 
+def _parse_roc_ym(val: Any) -> str | None:
+    """Parse Taiwan ROC year-month (e.g. '11511') into 'YYYY-MM'."""
+    if val is None:
+        return None
+    digits = re.sub(r"[^0-9]", "", str(val).strip())
+    if len(digits) == 5:
+        roc_year = int(digits[:3])
+        month = int(digits[3:5])
+        if 1 <= month <= 12:
+            return f"{roc_year + 1911:04d}-{month:02d}"
+    return None
+
+
 class TWSECache:
     """In-memory TTL cache for TWSE & TPEX OpenAPI bulk endpoints."""
 
@@ -112,6 +129,12 @@ class TWSECache:
         self._tpex_pe: dict[str, dict[str, Any]] = {}
         self._tpex_pe_ts: float = 0.0
         self._tpex_pe_fail_ts: float = 0.0
+        self._twse_rev: dict[str, dict[str, Any]] = {}
+        self._twse_rev_ts: float = 0.0
+        self._twse_rev_fail_ts: float = 0.0
+        self._tpex_rev: dict[str, dict[str, Any]] = {}
+        self._tpex_rev_ts: float = 0.0
+        self._tpex_rev_fail_ts: float = 0.0
         self._t86: dict[str, dict[str, Any]] = {}
         self._t86_date: str | None = None
         self._t86_ts: float = 0.0
@@ -177,6 +200,64 @@ class TWSECache:
                 if self._needs_refresh(self._mi_index, self._mi_index_ts, self._mi_index_fail_ts):
                     await self._refresh_mi_index()
         return self._mi_index_twii
+
+    async def get_twse_monthly_rev(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._twse_rev, self._twse_rev_ts, self._twse_rev_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._twse_rev, self._twse_rev_ts, self._twse_rev_fail_ts):
+                    await self._refresh_twse_rev()
+        return self._twse_rev.get(symbol)
+
+    async def get_tpex_monthly_rev(self, symbol: str) -> dict[str, Any] | None:
+        if self._needs_refresh(self._tpex_rev, self._tpex_rev_ts, self._tpex_rev_fail_ts):
+            async with self._lock:
+                if self._needs_refresh(self._tpex_rev, self._tpex_rev_ts, self._tpex_rev_fail_ts):
+                    await self._refresh_tpex_rev()
+        return self._tpex_rev.get(symbol)
+
+    async def _refresh_twse_rev(self) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = await client.get(TWSE_MONTHLY_REV_URL)
+                resp.raise_for_status()
+                rows = resp.json()
+                if isinstance(rows, list):
+                    parsed = {
+                        str(r.get("公司代號", "")).strip().upper(): r
+                        for r in rows
+                        if isinstance(r, dict) and r.get("公司代號")
+                    }
+                    if parsed:
+                        self._twse_rev = parsed
+                        self._twse_rev_ts = time.monotonic()
+                        self._twse_rev_fail_ts = 0.0
+                        return
+                self._twse_rev_fail_ts = time.monotonic()
+        except Exception as exc:
+            self._twse_rev_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TWSE monthly revenue t187ap05_L: %s", exc)
+
+    async def _refresh_tpex_rev(self) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = await client.get(TPEX_MONTHLY_REV_URL)
+                resp.raise_for_status()
+                rows = resp.json()
+                if isinstance(rows, list):
+                    parsed = {
+                        str(r.get("公司代號", "")).strip().upper(): r
+                        for r in rows
+                        if isinstance(r, dict) and r.get("公司代號")
+                    }
+                    if parsed:
+                        self._tpex_rev = parsed
+                        self._tpex_rev_ts = time.monotonic()
+                        self._tpex_rev_fail_ts = 0.0
+                        return
+                self._tpex_rev_fail_ts = time.monotonic()
+        except Exception as exc:
+            self._tpex_rev_fail_ts = time.monotonic()
+            logger.warning("Failed to fetch TPEX monthly revenue mopsfin_t187ap05_O: %s", exc)
 
     async def _refresh_bwibbu(self) -> None:
         try:
@@ -458,6 +539,17 @@ class OvernightMacroCache:
             vix_change_pct=self._data.get("vix_change_pct"),
             twii_return_20d=twii_r20,
             twii_return_60d=twii_r60,
+            us_10y_yield=self._data.get("us_10y_yield"),
+            us_10y_change_bp=self._data.get("us_10y_change_bp"),
+            us_10y_20d_change_bp=self._data.get("us_10y_20d_change_bp"),
+            us_10y_60d_change_bp=self._data.get("us_10y_60d_change_bp"),
+            us_3m_yield=self._data.get("us_3m_yield"),
+            us_3m_60d_change_bp=self._data.get("us_3m_60d_change_bp"),
+            usd_twd=self._data.get("usd_twd"),
+            usd_twd_change_pct=self._data.get("usd_twd_change_pct"),
+            usd_twd_20d_change_pct=self._data.get("usd_twd_20d_change_pct"),
+            tw_policy_rate_pct=CBC_POLICY_RATE_PCT,
+            cbc_rate_change_bp=CBC_LAST_RATE_CHANGE_BP,
             is_fresh_for_tw=is_fresh,
         )
 
@@ -471,6 +563,7 @@ class OvernightMacroCache:
             }
             fetched: dict[str, Any] = {}
             dates: list[str] = []
+            change_dates: dict[str, str] = {}
             for key, sym in mapping.items():
                 try:
                     hist = yf.Ticker(sym).history(period="5d", interval="1d", auto_adjust=False)
@@ -482,13 +575,57 @@ class OvernightMacroCache:
                     c_now = _safe_float(closes.iloc[-1])
                     c_prev = _safe_float(closes.iloc[-2])
                     if c_now is not None and c_prev and c_prev > 0:
+                        bar_dt = closes.index[-1].strftime("%Y-%m-%d")
                         fetched[key] = round((c_now - c_prev) / c_prev * 100.0, 2)
+                        change_dates[key] = bar_dt
                         if sym == "^VIX":
                             fetched["vix_level"] = round(c_now, 2)
                         else:
-                            dates.append(closes.index[-1].strftime("%Y-%m-%d"))
+                            dates.append(bar_dt)
                 except Exception as exc:
                     logger.debug("Overnight macro fetch failed for %s: %s", sym, exc)
+
+            # Interest-rate yield curve (^TNX 10Y Treasury, ^IRX 3M T-bill) & USD/TWD FX (TWD=X)
+            for rate_sym, prefix in (("^TNX", "us_10y"), ("^IRX", "us_3m"), ("TWD=X", "usd_twd")):
+                try:
+                    r_hist = yf.Ticker(rate_sym).history(period="6mo", interval="1d", auto_adjust=False)
+                    if r_hist is None or r_hist.empty:
+                        continue
+                    r_closes = r_hist["Close"].dropna()
+                    if r_closes.empty:
+                        continue
+                    c_now = _safe_float(r_closes.iloc[-1])
+                    if c_now is None or c_now <= 0:
+                        continue
+                    r_dt = r_closes.index[-1].strftime("%Y-%m-%d")
+                    if prefix == "usd_twd":
+                        fetched["usd_twd"] = round(c_now, 3)
+                        if len(r_closes) >= 2:
+                            c_prev = _safe_float(r_closes.iloc[-2])
+                            if c_prev and c_prev > 0:
+                                fetched["usd_twd_change_pct"] = round((c_now - c_prev) / c_prev * 100.0, 2)
+                                change_dates["usd_twd_change_pct"] = r_dt
+                        if len(r_closes) >= 21:
+                            c_20 = _safe_float(r_closes.iloc[-21])
+                            if c_20 and c_20 > 0:
+                                fetched["usd_twd_20d_change_pct"] = round((c_now - c_20) / c_20 * 100.0, 2)
+                    else:
+                        fetched[f"{prefix}_yield"] = round(c_now, 3)
+                        if prefix == "us_10y" and len(r_closes) >= 2:
+                            c_prev = _safe_float(r_closes.iloc[-2])
+                            if c_prev is not None:
+                                fetched["us_10y_change_bp"] = round((c_now - c_prev) * 100.0, 1)
+                                change_dates["us_10y_change_bp"] = r_dt
+                        if prefix == "us_10y" and len(r_closes) >= 21:
+                            c_20 = _safe_float(r_closes.iloc[-21])
+                            if c_20 is not None:
+                                fetched["us_10y_20d_change_bp"] = round((c_now - c_20) * 100.0, 1)
+                        if len(r_closes) >= 61:
+                            c_60 = _safe_float(r_closes.iloc[-61])
+                            if c_60 is not None:
+                                fetched[f"{prefix}_60d_change_bp"] = round((c_now - c_60) * 100.0, 1)
+                except Exception as exc:
+                    logger.debug("Rate/FX macro fetch failed for %s: %s", rate_sym, exc)
 
             # TAIEX (^TWII) 20D & 60D benchmark returns for relative strength (RS) calculation
             try:
@@ -512,7 +649,12 @@ class OvernightMacroCache:
                 logger.debug("TAIEX benchmark fetch failed: %s", exc)
 
             if fetched and dates:
-                fetched["trade_date"] = max(dates)
+                latest_us_dt = max(dates)
+                fetched["trade_date"] = latest_us_dt
+                # Drop any 1D change series whose latest bar lags `latest_us_dt` (e.g. delayed index feed at US open)
+                for chg_key, dt_val in change_dates.items():
+                    if dt_val < latest_us_dt:
+                        fetched.pop(chg_key, None)
                 self._data = fetched
                 self._ts = time.monotonic()
                 self._fail_ts = 0.0
@@ -843,6 +985,36 @@ class MarketDataProvider:
                 net_volume_ratio=net_ratio,
             )
 
+        # Fetch official MOPS monthly revenue (TWSE t187ap05_L / TPEX mopsfin_t187ap05_O) for non-ETF equities
+        mops_rev: dict[str, Any] | None = None
+        if not etf:
+            if tpex_q or tpex_pe:
+                mops_rev = await self.twse_cache.get_tpex_monthly_rev(sym)
+            elif twse_bw or twse_day or twse_mi:
+                mops_rev = await self.twse_cache.get_twse_monthly_rev(sym)
+
+        rev_ym: str | None = None
+        m_rev_yoy: float | None = None
+        m_rev_mom: float | None = None
+        cum_rev_yoy: float | None = None
+        rev_note = ""
+        if mops_rev:
+            rev_ym = _parse_roc_ym(mops_rev.get("資料年月"))
+            m_rev_yoy = _safe_float(mops_rev.get("營業收入-去年同月增減(%)"))
+            m_rev_mom = _safe_float(mops_rev.get("營業收入-上月比較增減(%)"))
+            cum_rev_yoy = _safe_float(mops_rev.get("累計營業收入-前期比較增減(%)"))
+            raw_note = str(mops_rev.get("備註") or "").strip()
+            if raw_note and raw_note not in {"-", "--", "無", "N/A", "None"}:
+                rev_note = raw_note
+            if "MOPS 公開資訊觀測站" not in sources:
+                sources.append("MOPS 公開資訊觀測站")
+
+        # Fallback to official MOPS YoY if Yahoo Finance quarterly YoY is missing (use cumulative YTD for volatile financials)
+        is_fin_sector = (not etf) and any(kw in (sector or "") for kw in ("金融", "金控", "銀行", "保險"))
+        final_rev_yoy = yf_data.get("revenue_yoy")
+        if final_rev_yoy is None and not etf:
+            final_rev_yoy = cum_rev_yoy if is_fin_sector else (m_rev_yoy if m_rev_yoy is not None else cum_rev_yoy)
+
         quote = QuoteSnapshot(
             symbol=sym,
             name=name,
@@ -882,12 +1054,17 @@ class MarketDataProvider:
             if yf_data.get("gross_margin") is not None
             else None,
             pe_ratio=round(pe_ratio, 2) if pe_ratio is not None else None,
-            revenue_yoy=round(yf_data["revenue_yoy"], 2)
-            if yf_data.get("revenue_yoy") is not None
+            revenue_yoy=round(final_rev_yoy, 2)
+            if final_rev_yoy is not None
             else None,
             revenue_qoq=round(yf_data["revenue_qoq"], 2)
             if yf_data.get("revenue_qoq") is not None
             else None,
+            monthly_revenue_ym=rev_ym,
+            monthly_revenue_yoy=round(m_rev_yoy, 2) if m_rev_yoy is not None else None,
+            monthly_revenue_mom=round(m_rev_mom, 2) if m_rev_mom is not None else None,
+            cumulative_revenue_yoy=round(cum_rev_yoy, 2) if cum_rev_yoy is not None else None,
+            monthly_revenue_note=rev_note,
             eps_period="ETF 不適用企業 EPS" if etf else "近四季累計 (TTM)",
             margin_period="ETF 不適用企業毛利率" if etf else "最新季度財報",
             yoy_label="近一年報酬率 (YoY)" if etf else "營收年增率 (YoY)",

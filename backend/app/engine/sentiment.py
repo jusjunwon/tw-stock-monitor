@@ -5,38 +5,56 @@ from typing import Literal
 
 from app.models import NewsItem, SentimentLabel
 
-# Weighted Traditional Chinese financial lexicon (Taiwan market terminology)
+# Weighted Traditional Chinese financial lexicon (Taiwan market, earnings call & monetary policy terminology)
 BULLISH_TERMS: dict[str, float] = {
     "創高": 1.6,
     "創新高": 1.8,
     "歷史新高": 2.0,
+    "單月歷史新高": 2.0,
+    "創單月新高": 1.9,
+    "歷史次高": 1.6,
     "優於預期": 1.8,
     "超乎預期": 1.8,
     "大幅成長": 1.7,
     "營收大增": 1.7,
     "獲利大增": 1.7,
     "上調財測": 2.0,
+    "上修全年": 1.9,
+    "三度上修": 2.0,
     "調升目標價": 1.8,
     "上調目標價": 1.8,
     "外資買超": 1.5,
     "投信買超": 1.4,
     "法人買超": 1.5,
+    "土洋同買": 1.7,
     "買進": 1.3,
     "加碼": 1.3,
+    "補貨": 1.3,
+    "敲進": 1.3,
+    "回補": 1.2,
     "看好": 1.2,
     "樂觀": 1.2,
     "強勁": 1.3,
     "暢旺": 1.3,
     "滿載": 1.4,
+    "產能滿載": 1.6,
+    "遠超供給": 1.6,
     "供不應求": 1.5,
+    "大幅放量": 1.7,
+    "量產出貨": 1.6,
+    "放量出貨": 1.6,
     "漲停": 1.8,
     "大漲": 1.5,
+    "狂飆": 1.6,
     "飆漲": 1.6,
+    "強彈": 1.4,
+    "大反攻": 1.4,
     "反彈": 1.0,
     "走強": 1.1,
     "成長": 0.9,
     "年增": 0.8,
     "季增": 0.8,
+    "月增": 0.7,
     "突破": 1.1,
     "擴產": 1.0,
     "AI需求": 1.3,
@@ -49,6 +67,12 @@ BULLISH_TERMS: dict[str, float] = {
     "高殖利率": 1.1,
     "訂單滿手": 1.6,
     "轉虧為盈": 1.8,
+    "升息受惠": 1.6,
+    "利差擴大": 1.6,
+    "存放利差": 1.4,
+    "鬆綁房市": 1.3,
+    "信用管制鬆綁": 1.4,
+    "上修GDP": 1.3,
     "受惠": 1.0,
     "利多": 1.5,
     "亮眼": 1.2,
@@ -67,6 +91,9 @@ BEARISH_TERMS: dict[str, float] = {
     "外資賣超": 1.5,
     "投信賣超": 1.4,
     "法人賣超": 1.5,
+    "倒貨": 1.4,
+    "連砍": 1.5,
+    "挨砍": 1.4,
     "提款": 1.2,
     "重挫": 1.8,
     "暴跌": 2.0,
@@ -76,16 +103,26 @@ BEARISH_TERMS: dict[str, float] = {
     "疲軟": 1.3,
     "衰退": 1.5,
     "下滑": 1.2,
+    "淡季下滑": 1.4,
     "年減": 1.0,
     "季減": 1.0,
+    "月減": 0.8,
     "虧損": 1.6,
     "轉盈為虧": 2.0,
     "毛利率下滑": 1.7,
     "毛利率承壓": 1.6,
+    "稀釋毛利": 1.2,
     "庫存調整": 1.3,
     "去化緩慢": 1.4,
     "砍單": 1.9,
     "掉單": 1.8,
+    "鷹派升息": 1.5,
+    "升息衝擊": 1.6,
+    "殺估值": 1.7,
+    "本益比修正": 1.5,
+    "殖利率飆升": 1.4,
+    "資金外流": 1.4,
+    "外資匯出": 1.4,
     "地緣政治風險": 1.3,
     "關稅衝擊": 1.6,
     "關稅風險": 1.4,
@@ -117,7 +154,29 @@ NEGATION_PHRASES: dict[str, float] = {
     "利多出盡": -1.4,
     "漲多拉回": -0.9,
     "外資轉賣": -1.4,
+    "由買轉賣": -1.3,
+    "轉賣": -1.1,
 }
+
+RETAIL_FORUM_SOURCES = ("股市爆料同學會", "Dcard", "PTT", "Mobile01")
+AUTHORITATIVE_EXPERT_SOURCES = (
+    "公開資訊觀測站",
+    "MOPS",
+    "鉅亨網",
+    "MoneyDJ",
+    "經濟日報",
+    "工商時報",
+    "中央社",
+    "豐雲學堂",
+    "永豐金",
+    "財訊",
+    "先探",
+    "財報狗",
+    "優分析",
+    "UAnalyze",
+    "旺得富",
+    "口袋證券",
+)
 
 
 @dataclass
@@ -127,8 +186,10 @@ class SentimentResult:
     matched_keywords: list[str]
 
 
-def classify_text_sentiment(title: str, summary: str = "") -> SentimentResult:
-    """Classify Traditional Chinese financial news text into 利多 / 利空 / 中立."""
+def classify_text_sentiment(
+    title: str, summary: str = "", sector: str = ""
+) -> SentimentResult:
+    """Classify Traditional Chinese financial news text into 利多 / 利空 / 中立 (with sector-aware rate logic)."""
     # Title carries 1.5x weight compared to body summary
     title_text = (title or "").strip()
     body_text = (summary or "").strip()
@@ -177,6 +238,21 @@ def classify_text_sentiment(title: str, summary: str = "") -> SentimentResult:
         if hit:
             matched.append(f"利多:{term}")
 
+    # Sector-aware Central Bank rate-hike transmission (央行升息 / 終結連10凍 / 升息半碼)
+    combined_raw = f"{title_text} {body_text}"
+    if any(k in combined_raw for k in ("央行升息", "升息半碼", "終結連10凍", "調升政策利率")):
+        is_fin = any(k in (sector or "") for k in ("金融", "金控", "銀行"))
+        is_lev = "槓桿" in (sector or "")
+        if is_fin:
+            pos_score += 1.5
+            matched.append("利多:央行升息利差受惠")
+        elif is_lev:
+            neg_score += 1.2
+            matched.append("利空:升息墊高槓桿融資成本")
+        elif "預防性" not in combined_raw and "鬆綁" not in combined_raw:
+            neg_score += 0.7
+            matched.append("利空:央行升息評價收斂")
+
     total = pos_score + neg_score
     if total == 0:
         return SentimentResult(label="中立", score=0.0, matched_keywords=[])
@@ -198,15 +274,51 @@ def classify_news_category(
     title: str, summary: str = ""
 ) -> Literal["財經新聞", "法說會與季報", "專家觀點"]:
     text = f"{title} {summary}"
-    if any(k in text for k in ("法說會", "法說", "季報", "財報", "財測", "毛利率", "EPS", "獲利")):
+    if any(
+        k in text
+        for k in ("法說會", "法說", "季報", "財報", "財測", "毛利率", "EPS", "獲利", "單月營收", "累計營收", "重大訊息")
+    ):
         return "法說會與季報"
-    if any(k in text for k in ("外資", "投信", "分析師", "券商", "目標價", "評等", "專家", "觀點", "法人")):
+    if any(
+        k in text
+        for k in (
+            "外資",
+            "投信",
+            "分析師",
+            "券商",
+            "目標價",
+            "評等",
+            "專家",
+            "觀點",
+            "法人",
+            "央行",
+            "理監事",
+            "聯準會",
+            "FOMC",
+            "升息",
+        )
+    ):
         return "專家觀點"
     return "財經新聞"
 
 
+def _item_authority_weight(item: NewsItem) -> float:
+    """Weight earnings calls & authoritative financial expert research above retail forum noise."""
+    src = f"{item.source} {item.title}"
+    if any(f in src for f in RETAIL_FORUM_SOURCES):
+        return 0.35
+    w = 1.0
+    if item.category == "法說會與季報":
+        w *= 1.30
+    elif item.category == "專家觀點":
+        w *= 1.18
+    if any(auth in item.source for auth in AUTHORITATIVE_EXPERT_SOURCES):
+        w *= 1.15
+    return w
+
+
 def aggregate_sentiment(news_items: list[NewsItem]) -> dict[str, int | float | str]:
-    """Compute overall sentiment score (0-100) and breakdown across news items."""
+    """Compute authority-weighted overall sentiment score (0-100) and breakdown across news items."""
     if not news_items:
         return {
             "total": 0,
@@ -221,7 +333,14 @@ def aggregate_sentiment(news_items: list[NewsItem]) -> dict[str, int | float | s
     bullish = sum(1 for n in news_items if n.sentiment == "利多")
     bearish = sum(1 for n in news_items if n.sentiment == "利空")
     neutral = sum(1 for n in news_items if n.sentiment == "中立")
-    avg_polarity = sum(n.sentiment_score for n in news_items) / len(news_items)
+
+    weights = [_item_authority_weight(n) for n in news_items]
+    total_w = sum(weights)
+    avg_polarity = (
+        sum(n.sentiment_score * w for n, w in zip(news_items, weights)) / total_w
+        if total_w > 0
+        else 0.0
+    )
 
     # Map polarity [-1, +1] -> [0, 100] with gentle scaling so extreme headlines reach ~85-95 / ~10-20
     score_100 = round(max(0.0, min(100.0, 50.0 + avg_polarity * 65.0)), 1)

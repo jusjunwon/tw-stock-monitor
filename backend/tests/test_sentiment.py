@@ -75,3 +75,79 @@ def test_aggregate_sentiment_empty_and_mixed():
     assert agg["bearish_count"] == 0
     assert agg["overall_label"] == "利多"
     assert float(agg["score_0_100"]) > 75.0
+
+
+def test_sector_aware_central_bank_rate_hike_and_authority_weighting():
+    from app.providers.news_provider import _is_relevant_to_symbol
+
+    headline = "台灣央行終結連10凍宣布升息半碼，重貼現率調升至2.125%"
+    res_fin = classify_text_sentiment(headline, sector="金融保險")
+    res_lev = classify_text_sentiment(headline, sector="槓桿型 ETF (2X)")
+    assert res_fin.label == "利多"
+    assert res_fin.score > 0.2
+    assert res_lev.label == "利空"
+    assert res_lev.score < -0.2
+
+    # Authority weighting: bullish official earnings call outweighs bearish retail forum post
+    mixed_items = [
+        NewsItem(
+            id="mops-1",
+            symbol="2454",
+            title="聯發科11月單月營收創單月歷史新高，AI加速器大幅放量",
+            source="公開資訊觀測站 MOPS",
+            url="https://mops.twse.com.tw/",
+            published_at="2026-12-17T08:00:00+00:00",
+            category="法說會與季報",
+            sentiment="利多",
+            sentiment_score=0.70,
+        ),
+        NewsItem(
+            id="forum-1",
+            symbol="2454",
+            title="散戶看空減碼賣出",
+            source="股市爆料同學會 (CMoney)",
+            url="https://example.com/forum",
+            published_at="2026-12-17T08:05:00+00:00",
+            category="財經新聞",
+            sentiment="利空",
+            sentiment_score=-0.70,
+        ),
+    ]
+    agg = aggregate_sentiment(mixed_items)
+    # Equal raw magnitudes (+0.70 vs -0.70), but MOPS earnings filing carries ~4.3x the weight of retail forum
+    assert float(agg["average_polarity"]) > 0.35
+    assert float(agg["score_0_100"]) > 70.0
+    assert agg["overall_label"] == "利多"
+
+    # Cross-stock false-positive filter rejects unrelated airline article for 1216 統一
+    assert (
+        _is_relevant_to_symbol(
+            "1216",
+            "統一",
+            False,
+            "11月營收衝233億元！「航空大廠」貨運營收年增45%",
+            "華航與長榮航受惠年底貨運旺季",
+        )
+        is False
+    )
+    assert (
+        _is_relevant_to_symbol(
+            "1216",
+            "統一",
+            False,
+            "統一超商與食品本業穩健成長",
+            "",
+        )
+        is True
+    )
+    assert (
+        _is_relevant_to_symbol(
+            "2881",
+            "富邦金",
+            False,
+            "央行升息半碼終結連10凍",
+            "",
+            is_macro_item=True,
+        )
+        is True
+    )

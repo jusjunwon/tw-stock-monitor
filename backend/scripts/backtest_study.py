@@ -25,16 +25,46 @@ from app.models import (
 )
 
 DEFAULT_CACHE_PATH = BACKEND_ROOT / "data" / "backtest_cache.pkl"
+REQUIRED_MACROS = ["^GSPC", "^SOX", "TSM", "^VIX", "^TWII", "^TNX", "^IRX", "TWD=X"]
+
+# Official historical Taiwan Central Bank (CBC) rediscount rate decisions (point-in-time, zero look-ahead)
+CBC_POLICY_SCHEDULE: list[tuple[pd.Timestamp, float, float]] = [
+    (pd.Timestamp("2020-03-19"), 1.125, -25.0),
+    (pd.Timestamp("2022-03-17"), 1.375, 25.0),
+    (pd.Timestamp("2022-06-16"), 1.500, 12.5),
+    (pd.Timestamp("2022-09-22"), 1.625, 12.5),
+    (pd.Timestamp("2022-12-15"), 1.750, 12.5),
+    (pd.Timestamp("2023-03-23"), 1.875, 12.5),
+    (pd.Timestamp("2024-03-21"), 2.000, 12.5),
+    (pd.Timestamp("2026-12-17"), 2.125, 12.5),
+]
+
+
+def point_in_time_cbc_state(dt: pd.Timestamp) -> tuple[float, float]:
+    """Return (tw_policy_rate_pct, active_cbc_rate_change_bp) known as of date `dt`."""
+    rate = 1.125
+    active_chg = 0.0
+    for d_eff, r_val, chg_bp in CBC_POLICY_SCHEDULE:
+        if dt >= d_eff:
+            rate = r_val
+            days_since = (dt - d_eff).days
+            if 0 <= days_since <= 45:
+                active_chg = chg_bp * max(0.0, 1.0 - days_since / 45.0)
+            else:
+                active_chg = 0.0
+    return rate, round(active_chg, 2)
 
 
 def ensure_cache(cache_path: Path, period: str = "5y", refresh: bool = False) -> dict:
-    """Load cached OHLCV + macro data, downloading from Yahoo Finance if missing or refresh=True."""
+    """Load cached OHLCV + macro/rate/FX data, downloading missing series from Yahoo Finance if needed."""
     if cache_path.exists() and not refresh:
         with open(cache_path, "rb") as f:
-            return pickle.load(f)
+            cached = pickle.load(f)
+        if all(m in cached.get("macros", {}) for m in REQUIRED_MACROS):
+            return cached
 
     tickers = list(dict.fromkeys(list(LARGE_CAP_UNIVERSE) + ["0050", "00631L"]))
-    print(f"Downloading {period} daily history for {len(tickers)} TW tickers + 5 macro indices...")
+    print(f"Downloading {period} daily history for {len(tickers)} TW tickers + {len(REQUIRED_MACROS)} macro/rate/FX indices...")
     stocks: dict[str, pd.DataFrame] = {}
     for sym in tickers:
         df = yf.Ticker(f"{sym}.TW").history(period=period, interval="1d", auto_adjust=False)
@@ -43,7 +73,7 @@ def ensure_cache(cache_path: Path, period: str = "5y", refresh: bool = False) ->
             stocks[sym] = df[["Open", "High", "Low", "Close", "Volume"]].copy()
 
     macros: dict[str, pd.DataFrame] = {}
-    for m in ["^GSPC", "^SOX", "TSM", "^VIX", "^TWII"]:
+    for m in REQUIRED_MACROS:
         df = yf.Ticker(m).history(period=period, interval="1d", auto_adjust=False)
         if df is not None and not df.empty:
             df.index = df.index.tz_localize(None).normalize()
@@ -72,6 +102,16 @@ def build_panel(cache: dict) -> pd.DataFrame:
     twii_c = macros["^TWII"]["Close"]
     twii_r20 = twii_c.pct_change(20) * 100.0
     twii_r60 = twii_c.pct_change(60) * 100.0
+
+    tnx_c = macros["^TNX"]["Close"] if "^TNX" in macros else pd.Series(dtype=float)
+    tnx_d1 = tnx_c.diff(1) * 100.0
+    tnx_d20 = tnx_c.diff(20) * 100.0
+    tnx_d60 = tnx_c.diff(60) * 100.0
+    irx_c = macros["^IRX"]["Close"] if "^IRX" in macros else pd.Series(dtype=float)
+    irx_d60 = irx_c.diff(60) * 100.0
+    twd_c = macros["TWD=X"]["Close"] if "TWD=X" in macros else pd.Series(dtype=float)
+    twd_r1 = twd_c.pct_change(1) * 100.0
+    twd_r20 = twd_c.pct_change(20) * 100.0
 
     dummy_ev = [
         EvidenceItem(rank=1, category="基本面", title="t", detail="d", impact="中性"),
@@ -119,6 +159,14 @@ def build_panel(cache: dict) -> pd.DataFrame:
         ret20 = c.pct_change(20) * 100.0
         ret60 = c.pct_change(60) * 100.0
 
+        tnx_lvl_s = tnx_c.reindex(df.index).ffill() if not tnx_c.empty else pd.Series(np.nan, index=df.index)
+        tnx_20_s = tnx_d20.reindex(df.index).ffill() if not tnx_d20.empty else pd.Series(np.nan, index=df.index)
+        tnx_60_s = tnx_d60.reindex(df.index).ffill() if not tnx_d60.empty else pd.Series(np.nan, index=df.index)
+        irx_lvl_s = irx_c.reindex(df.index).ffill() if not irx_c.empty else pd.Series(np.nan, index=df.index)
+        irx_60_s = irx_d60.reindex(df.index).ffill() if not irx_d60.empty else pd.Series(np.nan, index=df.index)
+        twd_lvl_s = twd_c.reindex(df.index).ffill() if not twd_c.empty else pd.Series(np.nan, index=df.index)
+        twd_20_s = twd_r20.reindex(df.index).ffill() if not twd_r20.empty else pd.Series(np.nan, index=df.index)
+
         for i in range(65, len(df) - 1):
             dt = df.index[i]
             dt_str = dt.strftime("%Y-%m-%d")
@@ -132,6 +180,18 @@ def build_panel(cache: dict) -> pd.DataFrame:
             vix_chg = float(vix_r.loc[dt]) if dt in vix_r.index else None
             twii20 = float(twii_r20.loc[dt]) if dt in twii_r20.index and pd.notna(twii_r20.loc[dt]) else None
             twii60 = float(twii_r60.loc[dt]) if dt in twii_r60.index and pd.notna(twii_r60.loc[dt]) else None
+
+            tnx_d1_v = float(tnx_d1.loc[dt]) if dt in tnx_d1.index and pd.notna(tnx_d1.loc[dt]) else None
+            twd_r1_v = float(twd_r1.loc[dt]) if dt in twd_r1.index and pd.notna(twd_r1.loc[dt]) else None
+            tnx_lvl_v = float(tnx_lvl_s.iloc[i]) if pd.notna(tnx_lvl_s.iloc[i]) else None
+            tnx_20_v = float(tnx_20_s.iloc[i]) if pd.notna(tnx_20_s.iloc[i]) else None
+            tnx_60_v = float(tnx_60_s.iloc[i]) if pd.notna(tnx_60_s.iloc[i]) else None
+            irx_lvl_v = float(irx_lvl_s.iloc[i]) if pd.notna(irx_lvl_s.iloc[i]) else None
+            irx_60_v = float(irx_60_s.iloc[i]) if pd.notna(irx_60_s.iloc[i]) else None
+            twd_lvl_v = float(twd_lvl_s.iloc[i]) if pd.notna(twd_lvl_s.iloc[i]) else None
+            twd_20_v = float(twd_20_s.iloc[i]) if pd.notna(twd_20_s.iloc[i]) else None
+            tw_rate_v, cbc_bp_v = point_in_time_cbc_state(dt)
+
             has_macro = (spx_v is not None) or (sox_v is not None) or (tsm_v is not None)
             macro_snap = (
                 OvernightMacroSnapshot(
@@ -143,9 +203,20 @@ def build_panel(cache: dict) -> pd.DataFrame:
                     vix_change_pct=vix_chg,
                     twii_return_20d=twii20,
                     twii_return_60d=twii60,
+                    us_10y_yield=tnx_lvl_v,
+                    us_10y_change_bp=tnx_d1_v if has_macro else None,
+                    us_10y_20d_change_bp=tnx_20_v,
+                    us_10y_60d_change_bp=tnx_60_v,
+                    us_3m_yield=irx_lvl_v,
+                    us_3m_60d_change_bp=irx_60_v,
+                    usd_twd=twd_lvl_v,
+                    usd_twd_change_pct=twd_r1_v if has_macro else None,
+                    usd_twd_20d_change_pct=twd_20_v,
+                    tw_policy_rate_pct=tw_rate_v,
+                    cbc_rate_change_bp=cbc_bp_v,
                     is_fresh_for_tw=has_macro,
                 )
-                if (has_macro or twii20 is not None or vix_v is not None)
+                if (has_macro or twii20 is not None or vix_v is not None or tnx_lvl_v is not None)
                 else None
             )
 

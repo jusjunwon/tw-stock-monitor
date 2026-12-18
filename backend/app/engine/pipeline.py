@@ -39,12 +39,22 @@ class AnalysisPipeline:
         sym = validate_tw_symbol(symbol)
         steps: list[PipelineStepLog] = []
 
-        # ── Step 1: 資訊抓取（法說會摘要、季報數據、過去 24 小時財經新聞） ──
+        # ── Step 1: 資訊抓取（法說會摘要、季報與每月營收數據、央行總經與過去 24 小時財經新聞） ──
         t0 = time.perf_counter()
         quote, raw_metrics = await self.market_provider.fetch_market_and_financials(sym)
-        news, earnings_brief = await self.news_provider.fetch_news_and_earnings(
-            sym, quote.name, quote.is_etf
-        )
+        try:
+            news, earnings_brief = await self.news_provider.fetch_news_and_earnings(
+                sym,
+                quote.name,
+                quote.is_etf,
+                sector=quote.sector,
+                raw_metrics=raw_metrics,
+            )
+        except TypeError:
+            # Backward compatibility for custom 3-arg test mock NewsProviders
+            news, earnings_brief = await self.news_provider.fetch_news_and_earnings(
+                sym, quote.name, quote.is_etf
+            )
         t1 = time.perf_counter()
         step1_ms = int((t1 - t0) * 1000)
         steps.append(

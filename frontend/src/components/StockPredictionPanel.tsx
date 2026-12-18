@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Activity, AlertTriangle, BarChart3, Clock, Cpu, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
+import { Activity, AlertTriangle, BarChart3, Clock, Cpu, Landmark, Sparkles, TrendingDown, TrendingUp } from "lucide-react";
 import type { HorizonForecast, PredictionDirection, StockPrediction } from "../types";
 
 interface Props {
@@ -297,6 +297,13 @@ export function StockPredictionPanel({ symbol, name, prediction }: Props) {
           </div>
 
           <p className="prediction-rationale">{active.summary}</p>
+
+          {prediction.macro_rate_summary && (
+            <div className="macro-rate-box">
+              <Landmark size={14} color="#f59e0b" style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+              <span>{prediction.macro_rate_summary}</span>
+            </div>
+          )}
 
           {prediction.kronos && prediction.kronos.predicted_candles.length > 0 && (
             <div className="kronos-box">

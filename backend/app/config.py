@@ -19,6 +19,12 @@ MAX_POLL_INTERVAL_SECONDS: int = 86400
 FUNDAMENTAL_WEIGHT: float = 0.60
 SENTIMENT_WEIGHT: float = 0.40
 
+# Central Bank Monetary Policy Baseline (updated for 2026-12-17 Q4 CBC +0.125% hike & Dec 2026 FOMC +25bp)
+# Overridable via environment variables for 24H container deployments without code edits.
+CBC_POLICY_RATE_PCT: float = float(os.environ.get("TW_MONITOR_CBC_RATE_PCT", "2.125"))
+CBC_LAST_RATE_CHANGE_BP: float = float(os.environ.get("TW_MONITOR_CBC_CHANGE_BP", "12.5"))
+FED_FUNDS_UPPER_PCT: float = float(os.environ.get("TW_MONITOR_FED_UPPER_PCT", "4.25"))
+
 # Large-cap blue-chip screening threshold (default NT$100B = 1,000 億元 to exclude small/junk stocks)
 DEFAULT_MIN_MARKET_CAP_BILLION: float = 100.0
 
