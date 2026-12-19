@@ -119,7 +119,7 @@ class AnalysisPipeline:
             except Exception as exc:
                 logger.warning("Kronos inference skipped for %s: %s", sym, exc)
         prediction = generate_prediction(
-            quote, raw_metrics, financial_health, decision, kronos_forecast=kronos_res
+            quote, raw_metrics, financial_health, decision, kronos_forecast=kronos_res, news=news
         )
         t7 = time.perf_counter()
         pred_sign = "+" if prediction.predicted_return_pct >= 0 else ""

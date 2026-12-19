@@ -39,6 +39,12 @@ CENTRAL_BANK_KEYWORDS = (
     "Fed",
     "FOMC",
     "利率決議",
+    "美債",
+    "殖利率",
+    "通膨",
+    "CPI",
+    "鮑爾",
+    "四巫日",
 )
 
 
@@ -149,7 +155,7 @@ class NewsProvider:
         if is_etf:
             q_earnings = f"{search_target} (成分股 OR 殖利率 OR 除息 OR 規模 OR 展望) when:30d"
         else:
-            q_earnings = f"{search_target} (法說會 OR 季報 OR 毛利率 OR EPS OR 財測) when:30d"
+            q_earnings = f"{search_target} (法說會 OR 季報 OR 毛利率 OR EPS OR 財測 OR 目標價) when:30d"
 
         gnews_24h, gnews_earnings, cnyes_items, yahoo_items, mops_items = await asyncio.gather(
             self._fetch_google_news_rss(q_24h, max_items=10),

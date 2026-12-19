@@ -1967,3 +1967,278 @@ async def test_overnight_macro_cache_drops_lagging_1d_series_at_us_open(monkeypa
     assert snap.is_fresh_for_tw is True
     assert snap.tsm_adr_change_pct == 3.0
     assert snap.sox_change_pct is None  # Stale 2026-12-16 SOX 1D move safely dropped!
+
+
+def test_clv_microstructure_reversal_gap_up_exhaustion_and_vol_expansion_52w_dd():
+    """Verify CLV closing-auction reversal, same-sign gap-up exhaustion, vol20/vol60 risk premium, 52W drawdown cushion, and NaN/flat-bar safety."""
+    import math
+
+    # Build 65 bars with mild early volatility and elevated recent 20-day volatility (vol_exp > 1.12)
+    base_bars = []
+    px = 100.0
+    for i in range(65):
+        step = 0.25 if i < 45 else (2.2 if i % 2 == 0 else -2.0)
+        px = max(50.0, px + step)
+        base_bars.append(
+            {
+                "date": f"2026-10-{(i % 28) + 1:02d}",
+                "open": px - 0.5,
+                "high": px + 1.5,
+                "low": px - 1.5,
+                "close": px,
+                "volume": 10_000_000.0,
+            }
+        )
+
+    # Bar closing right at intraday high (CLV = +1.0) vs right at intraday low (CLV = -1.0)
+    high_close_bars = list(base_bars[:-1]) + [
+        {"date": "2026-12-18", "open": 98.0, "high": 104.0, "low": 98.0, "close": 104.0, "volume": 20_000_000.0}
+    ]
+    low_close_bars = list(base_bars[:-1]) + [
+        {"date": "2026-12-18", "open": 103.5, "high": 104.0, "low": 98.0, "close": 98.0, "volume": 20_000_000.0}
+    ]
+
+    raw = RawFinancialMetrics(eps=25.0, gross_margin=45.0, pe_ratio=18.0, revenue_yoy=16.0, revenue_qoq=5.0)
+    q_high_clv = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=104.0,
+        change_percent=0.5,
+        volume=20_000_000,
+        avg_volume_20d=10_000_000,
+        ma5=102.0,
+        ma20=102.0,
+        ma60=102.0,
+        rsi_14=52.0,
+        volatility_pct=28.0,
+        high_52w=105.0,
+        ohlcv_history=high_close_bars,
+    )
+    q_low_clv = q_high_clv.model_copy(update={"price": 98.0, "ohlcv_history": low_close_bars})
+    m = analyze_financial_metrics(q_high_clv, raw)
+    d = generate_decision(q_high_clv, m, [], _make_sentiment(55.0, "中立"))
+
+    p_hi = generate_prediction(q_high_clv, raw, m, d)
+    p_lo = generate_prediction(q_low_clv, raw, m, d)
+    assert p_hi.tomorrow is not None and p_lo.tomorrow is not None
+    assert p_lo.tomorrow.predicted_return_pct > p_hi.tomorrow.predicted_return_pct + 0.35
+    assert "收盤逼近當日高點" in p_hi.tomorrow.summary
+    assert "爆量長上影/收低" in p_lo.tomorrow.summary
+    assert "短線波動擴張具風險溢酬修復空間" in p_hi.trend_signal
+
+    # Same-sign gap-up exhaustion (Dec 17 -> Dec 18 pattern): big prior TW surge + big bullish US overnight cue
+    bull_us = OvernightMacroSnapshot(
+        trade_date="2026-12-17",
+        sp500_change_pct=3.19,
+        sox_change_pct=8.65,
+        tsm_adr_change_pct=7.10,
+        vix_level=20.38,
+        vix_change_pct=-14.26,
+        is_fresh_for_tw=True,
+    )
+    q_fresh_rally = q_high_clv.model_copy(update={"change_percent": 0.2, "overnight_macro": bull_us})
+    q_extended_rally = q_high_clv.model_copy(update={"change_percent": 6.5, "overnight_macro": bull_us})
+    p_fresh = generate_prediction(q_fresh_rally, raw, m, d)
+    p_ext = generate_prediction(q_extended_rally, raw, m, d)
+    assert p_fresh.tomorrow is not None and p_ext.tomorrow is not None
+    assert p_ext.tomorrow.predicted_return_pct < p_fresh.tomorrow.predicted_return_pct - 0.5
+    assert "前日大漲後隔夜追高易逢獲利了結" in p_ext.tomorrow.summary
+
+    # Quality-gated 52W drawdown cushion: sound fundamental stock (-25% from 52W high) gets cushion; junk stock does not
+    q_dd = q_high_clv.model_copy(update={"price": 100.0, "high_52w": 135.0, "ohlcv_history": []})
+    p_dd_good = generate_prediction(q_dd, raw, m, d)
+    d_junk = generate_decision(q_dd, m, [], _make_sentiment(30.0, "利空")).model_copy(update={"fundamental_score": 38.0})
+    p_dd_junk = generate_prediction(q_dd, raw, m, d_junk)
+    assert "自52週高點回檔" in p_dd_good.trend_signal
+    assert "自52週高點回檔" not in p_dd_junk.trend_signal
+
+    # Flat bar (high == low) and NaN/Inf/bool OHLCV poison safety
+    poison_bars = [
+        {"date": "2026-12-17", "open": float("nan"), "high": float("inf"), "low": True, "close": 100.0, "volume": 0},
+        {"date": "2026-12-18", "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1000},
+    ]
+    p_safe = generate_prediction(q_high_clv.model_copy(update={"ohlcv_history": poison_bars, "high_52w": float("nan")}), raw, m, d)
+    assert math.isfinite(p_safe.predicted_return_pct)
+    assert p_safe.tomorrow is not None and math.isfinite(p_safe.tomorrow.predicted_return_pct)
+
+
+def test_earnings_catalyst_and_yield_curve_slope_transmission():
+    """Fresh earnings-call / institutional target-price upgrades lift Factor 4, and positive 10Y-3M yield curve aids bank NIM."""
+    fin_q = QuoteSnapshot(
+        symbol="2881",
+        name="富邦金",
+        sector="金融保險",
+        is_etf=False,
+        price=130.0,
+        ma5=128.0,
+        ma20=126.0,
+        ma60=122.0,
+        rsi_14=55.0,
+        volatility_pct=24.0,
+    )
+    raw = RawFinancialMetrics(eps=8.0, gross_margin=38.0, pe_ratio=12.0, revenue_yoy=12.0, revenue_qoq=4.0)
+    m = analyze_financial_metrics(fin_q, raw)
+    d = generate_decision(fin_q, m, [], _make_sentiment(55.0, "中立"))
+
+    steep_macro = OvernightMacroSnapshot(trade_date="2026-12-18", us_10y_yield=4.98, us_3m_yield=4.29, is_fresh_for_tw=False)
+    inverted_macro = OvernightMacroSnapshot(trade_date="2026-12-18", us_10y_yield=3.80, us_3m_yield=4.50, is_fresh_for_tw=False)
+    p_steep = generate_prediction(fin_q.model_copy(update={"overnight_macro": steep_macro}), raw, m, d)
+    p_inv = generate_prediction(fin_q.model_copy(update={"overnight_macro": inverted_macro}), raw, m, d)
+    assert p_steep.macro_rate_summary is not None and "美債利差(10Y-3M) +0.69%" in p_steep.macro_rate_summary
+    assert p_steep.factors[2].contribution_pct >= p_inv.factors[2].contribution_pct + 0.20
+
+    bull_news = [
+        NewsItem(
+            id="e1",
+            symbol="2881",
+            title="富邦金法說報喜，高盛上調目標價並維持買進",
+            source="鉅亨網",
+            url="https://example.com/e1",
+            published_at="2026-12-18T10:00:00+00:00",
+            category="法說會與季報",
+            sentiment="利多",
+            sentiment_score=0.80,
+        )
+    ]
+    bear_news = [
+        NewsItem(
+            id="e2",
+            symbol="2881",
+            title="法說下修財測且外資降評賣超",
+            source="經濟日報",
+            url="https://example.com/e2",
+            published_at="2026-12-18T10:00:00+00:00",
+            category="法說會與季報",
+            sentiment="利空",
+            sentiment_score=-0.80,
+        )
+    ]
+    p_bull_cat = generate_prediction(fin_q, raw, m, d, news=bull_news)
+    p_bear_cat = generate_prediction(fin_q, raw, m, d, news=bear_news)
+    assert p_bull_cat.factors[3].contribution_pct > p_bear_cat.factors[3].contribution_pct + 1.0
+    assert "偏多催化" in p_bull_cat.factors[3].detail
+    assert "偏空壓抑" in p_bear_cat.factors[3].detail
+
+
+def test_earnings_catalyst_and_microstructure_edge_cases_and_db_hydration(tmp_path):
+    """Verify malformed/whitespace/mixed-tz timestamps, NaN catalyst safety, high<low & price>high_52w & price_history fallback, and DB hydration news parity."""
+    import math
+    from app.database import MonitorDatabase
+    from app.engine.predictor import _compute_earnings_catalyst_signal, _extract_candle_microstructure
+    from app.models import EarningsBrief, StockAnalysisReport
+
+    # 1. Mixed tz-aware/naive, whitespace ISO, malformed ts, retail forum exclusion, and NaN score safety
+    edge_news = [
+        NewsItem(
+            id="fresh-ws",
+            symbol="2330",
+            title="台積電法說報喜",
+            source="鉅亨網",
+            url="https://example.com/a",
+            published_at=" 2026-12-18T18:00:00+08:00 ",
+            category="法說會與季報",
+            sentiment="利多",
+            sentiment_score=0.80,
+        ),
+        NewsItem(
+            id="stale-naive",
+            symbol="2330",
+            title="25天前舊利空",
+            source="鉅亨網",
+            url="https://example.com/b",
+            published_at="2026-11-23T10:00:00",  # >14 days old -> excluded
+            category="法說會與季報",
+            sentiment="利空",
+            sentiment_score=-0.80,
+        ),
+        NewsItem(
+            id="forum-noise",
+            symbol="2330",
+            title="散戶喊空",
+            source="股市爆料同學會",
+            url="https://example.com/c",
+            published_at="2026-12-18T11:00:00+00:00",
+            category="專家觀點",
+            sentiment="利空",
+            sentiment_score=-0.90,
+        ),
+        NewsItem(
+            id="bad-ts",
+            symbol="2330",
+            title="無效日期利空",
+            source="財經媒體",
+            url="https://example.com/d",
+            published_at="garbage-ts",
+            category="專家觀點",
+            sentiment="利空",
+            sentiment_score=-0.40,
+        ),
+        NewsItem.model_construct(
+            id="nan-cat",
+            symbol="2330",
+            title="NaN資料",
+            source="鉅亨網",
+            url="https://example.com/e",
+            published_at="2026-12-18T11:00:00+00:00",
+            category="法說會與季報",
+            sentiment="中立",
+            sentiment_score=float("nan"),
+        ),
+    ]
+    cat_val, cat_note = _compute_earnings_catalyst_signal(edge_news)
+    assert math.isfinite(cat_val) and cat_val > 0.45
+    assert cat_note is not None and "偏多催化" in cat_note
+
+    # 2. Corrupted high < low bar, price > high_52w breakout, and <61 OHLCV bars falling back to >=61 price_history
+    ph_65 = [{"date": f"10/{(i % 28) + 1:02d}", "close": 100.0 + (0.2 * i if i < 45 else (2.5 if i % 2 == 0 else -2.0))} for i in range(65)]
+    q_edge = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=120.0,
+        high_52w=110.0,  # breakout above 52W high
+        price_history=ph_65,
+        ohlcv_history=[{"date": "2026-12-18", "open": 120.0, "high": 115.0, "low": 125.0, "close": 120.0, "volume": 1000}],  # high < low
+    )
+    clv, vol_exp, dd_52w = _extract_candle_microstructure(q_edge, 120.0)
+    assert clv is None  # corrupted high < low bar safely ignored
+    assert vol_exp is not None and math.isfinite(vol_exp) and vol_exp > 1.0  # fell back to 65-bar price_history
+    assert dd_52w == 0.0  # breakout capped at 0.0
+
+    # 3. Database._hydrate_report must pass report.news into generate_prediction()
+    db = MonitorDatabase(db_path=tmp_path / "hydrate.db")
+    raw = RawFinancialMetrics(eps=32.0, gross_margin=53.0, pe_ratio=19.0, revenue_yoy=15.0, revenue_qoq=5.0)
+    q_hyd = QuoteSnapshot(
+        symbol="2330",
+        name="台積電",
+        sector="半導體晶圓代工",
+        is_etf=False,
+        price=1000.0,
+        ma5=995.0,
+        ma20=990.0,
+        ma60=980.0,
+        rsi_14=55.0,
+        volatility_pct=26.0,
+    )
+    m = analyze_financial_metrics(q_hyd, raw)
+    d = generate_decision(q_hyd, m, edge_news[:1], _make_sentiment(55.0, "中立"))
+    legacy_report = StockAnalysisReport(
+        symbol="2330",
+        generated_at="2026-12-18T12:00:00+00:00",
+        trigger="manual",
+        quote=q_hyd,
+        raw_metrics=raw,
+        financial_health=m,
+        earnings_brief=EarningsBrief(headline="h", highlights=["hl"], sources=["s"]),
+        news=edge_news[:1],
+        sentiment_summary=_make_sentiment(55.0, "中立"),
+        decision=d,
+        prediction=None,
+        pipeline_steps=[],
+    )
+    hydrated = db._hydrate_report(legacy_report)
+    assert hydrated.prediction is not None
+    assert "偏多催化" in hydrated.prediction.factors[3].detail

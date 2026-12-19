@@ -151,3 +151,97 @@ def test_sector_aware_central_bank_rate_hike_and_authority_weighting():
         )
         is True
     )
+
+
+def test_sell_the_news_and_recency_time_decay_weighting():
+    """Sell-the-news headlines (e.g. beat + after-hours plunge) must not score bullish, and fresh news outweighs stale 20-day news."""
+    sell_news = classify_text_sentiment(
+        "美光財報優於預期卻利多出盡，盤後反跌逾5%引發記憶體股開高走低爆量黑K"
+    )
+    assert sell_news.label == "利空"
+    assert sell_news.score < -0.15
+
+    # Recency decay: fresh bullish earnings call vs 21-day-old bearish headline of equal raw magnitude
+    items = [
+        NewsItem(
+            id="fresh-1",
+            symbol="2330",
+            title="台積電高盛目標價調升至3500元，維持買進",
+            source="經濟日報",
+            url="https://example.com/fresh",
+            published_at="2026-12-18T12:00:00+00:00",
+            category="專家觀點",
+            sentiment="利多",
+            sentiment_score=0.70,
+        ),
+        NewsItem(
+            id="stale-1",
+            symbol="2330",
+            title="舊聞：外資減碼賣超",
+            source="經濟日報",
+            url="https://example.com/stale",
+            published_at="2026-11-27T12:00:00+00:00",
+            category="專家觀點",
+            sentiment="利空",
+            sentiment_score=-0.70,
+        ),
+    ]
+    agg = aggregate_sentiment(items)
+    assert float(agg["average_polarity"]) > 0.25
+    assert agg["overall_label"] == "利多"
+
+
+def test_lexicon_longest_first_no_masking_or_double_counting_and_malformed_ts_safety():
+    """Compound bearish/bullish terms must match longest-first without masking or double-counting; malformed timestamps & NaN scores must not distort aggregation."""
+    import math
+
+    # Compound bearish term '毛利率下滑' (1.7) must not be masked by shorter '下滑' (1.2)
+    gm_drop = classify_text_sentiment("台積電毛利率下滑")
+    assert "利空:毛利率下滑" in gm_drop.matched_keywords
+    assert "利空:下滑" not in gm_drop.matched_keywords
+    assert gm_drop.score < -0.60  # (1.7*1.5) / (1.7*1.5 + 1.5) = -0.630
+
+    # Compound bullish terms must not double-count shorter substrings ('單月歷史新高', '營收創高', '重申買進')
+    bull = classify_text_sentiment("高盛重申買進，台積電營收創高單月歷史新高")
+    assert bull.matched_keywords == ["利多:單月歷史新高", "利多:重申買進", "利多:營收創高"]
+
+    # Undated/malformed timestamp must not outrank valid 3-day-old article, and NaN score must not poison average_polarity
+    mixed = [
+        NewsItem(
+            id="dated-3d",
+            symbol="2330",
+            title="最新法說利多",
+            source="鉅亨網",
+            url="https://example.com/1",
+            published_at=" 2026-12-15T10:00:00Z ",  # leading/trailing whitespace must still parse
+            category="法說會與季報",
+            sentiment="利多",
+            sentiment_score=0.70,
+        ),
+        NewsItem(
+            id="undated",
+            symbol="2330",
+            title="無日期利空",
+            source="鉅亨網",
+            url="https://example.com/2",
+            published_at="not-a-valid-date",
+            category="法說會與季報",
+            sentiment="利空",
+            sentiment_score=-0.70,
+        ),
+        NewsItem.model_construct(
+            id="nan-item",
+            symbol="2330",
+            title="異常NaN",
+            source="鉅亨網",
+            url="https://example.com/3",
+            published_at="2026-12-18T10:00:00+00:00",
+            category="財經新聞",
+            sentiment="中立",
+            sentiment_score=float("nan"),
+        ),
+    ]
+    agg = aggregate_sentiment(mixed)
+    assert math.isfinite(float(agg["average_polarity"]))
+    assert float(agg["average_polarity"]) > 0.0
+    assert float(agg["score_0_100"]) > 50.0

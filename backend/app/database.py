@@ -277,6 +277,7 @@ class MonitorDatabase:
                 report.raw_metrics,
                 report.financial_health,
                 report.decision,
+                news=report.news,
             )
         return report
 

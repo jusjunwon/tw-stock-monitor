@@ -9,6 +9,7 @@ from app.models import (
     HorizonForecast,
     KronosForecastSnapshot,
     MetricAnalysis,
+    NewsItem,
     PredictionDirection,
     PredictionFactor,
     QuoteSnapshot,
@@ -349,6 +350,20 @@ def _compute_monetary_rate_fx_context(
             cbc_ease = _clamp(abs(cbc_bp) * (0.008 if is_fin else 0.016), 0.0, 0.55)
             contrib += cbc_ease
 
+    # 4. US Treasury Yield-Curve Slope (10Y - 3M, Estrella & Mishkin 1998) for bank NIM & macro cycle
+    yc_slope = (tnx_lvl - irx_lvl) if (tnx_lvl is not None and irx_lvl is not None) else None
+    if yc_slope is not None and is_fin:
+        if yc_slope > 0.30:
+            yc_adj = _clamp((yc_slope - 0.30) * 0.30, 0.0, 0.30)
+            contrib += yc_adj
+            if yc_adj >= 0.15:
+                notes.append(f"美債殖利率曲線正斜率 (+{yc_slope:.2f}%) 有利銀行利差")
+        elif yc_slope < -0.25:
+            yc_adj = -_clamp((-yc_slope - 0.25) * 0.30, 0.0, 0.30)
+            contrib += yc_adj
+            if yc_adj <= -0.15:
+                notes.append(f"美債殖利率曲線倒掛 ({yc_slope:+.2f}%) 壓抑金融利差")
+
     # Build human-readable macro & central-bank rate summary banner
     if tw_rate is not None:
         if cbc_bp is not None and cbc_bp > 0:
@@ -362,6 +377,8 @@ def _compute_monetary_rate_fx_context(
         summary_parts.append(f"美債10Y殖利率 {tnx_lvl:.2f}%{d20_txt}")
     if irx_lvl is not None:
         summary_parts.append(f"美3M短率 {irx_lvl:.2f}%")
+    if yc_slope is not None:
+        summary_parts.append(f"美債利差(10Y-3M) {yc_slope:+.2f}%")
     if twd_spot is not None:
         fx20_txt = f"（20日 {twd_r20:+.2f}%）" if twd_r20 is not None else ""
         summary_parts.append(f"美元/台幣 {twd_spot:.2f}{fx20_txt}")
@@ -441,6 +458,151 @@ def _extract_fallback_technicals(
     return ma5, ma20, ma60, rsi_14, vol_pct, ret_20d, ret_60d
 
 
+def _extract_candle_microstructure(
+    quote: QuoteSnapshot,
+    price: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    """
+    Extract microstructure & volatility-regime features strictly from point-in-time OHLCV:
+      - clv: Close Location Value ((C - L) - (H - C)) / (H - L) in [-1, +1] (closing-auction reversal)
+      - vol_exp: beta-neutral vol20 / vol60 expansion ratio (French-Schwert-Stambaugh risk premium)
+      - dd_52w: drawdown (%) from 52-week high (<= 0, De Bondt-Thaler quality-gated mean reversion)
+    """
+    clv: float | None = None
+    ohlcv_closes: list[float] = []
+    ohlcv_highs: list[float] = []
+    for bar in quote.ohlcv_history:
+        if not isinstance(bar, dict):
+            continue
+        c_raw = bar.get("close")
+        h_raw = bar.get("high")
+        l_raw = bar.get("low")
+        if (
+            isinstance(c_raw, (int, float))
+            and not isinstance(c_raw, bool)
+            and math.isfinite(float(c_raw))
+            and float(c_raw) > 0
+        ):
+            ohlcv_closes.append(float(c_raw))
+        if (
+            isinstance(h_raw, (int, float))
+            and not isinstance(h_raw, bool)
+            and math.isfinite(float(h_raw))
+            and float(h_raw) > 0
+        ):
+            ohlcv_highs.append(float(h_raw))
+
+    if quote.ohlcv_history:
+        last_bar = quote.ohlcv_history[-1]
+        if isinstance(last_bar, dict):
+            h_v = last_bar.get("high")
+            l_v = last_bar.get("low")
+            c_v = last_bar.get("close")
+            if all(
+                isinstance(x, (int, float))
+                and not isinstance(x, bool)
+                and math.isfinite(float(x))
+                and float(x) > 0
+                for x in (h_v, l_v, c_v)
+            ):
+                hf, lf, cf = float(h_v), float(l_v), float(c_v)  # type: ignore[arg-type]
+                rng = hf - lf
+                if rng > 1e-9:
+                    clv = _clamp(((cf - lf) - (hf - cf)) / rng, -1.0, 1.0)
+
+    # Prefer ohlcv_history closes, fallback to price_history closes for vol20 / vol60 ratio
+    closes = ohlcv_closes
+    if len(closes) < 61:
+        ph_closes = [
+            float(p["close"])
+            for p in quote.price_history
+            if isinstance(p, dict)
+            and isinstance(p.get("close"), (int, float))
+            and not isinstance(p.get("close"), bool)
+            and math.isfinite(float(p["close"]))
+            and float(p["close"]) > 0
+        ]
+        if len(ph_closes) > len(closes):
+            closes = ph_closes
+
+    vol_exp: float | None = None
+    if len(closes) >= 61:
+        rets = [
+            (closes[i] - closes[i - 1]) / closes[i - 1]
+            for i in range(len(closes) - 60, len(closes))
+            if closes[i - 1] > 0
+        ]
+        if len(rets) >= 60:
+            r20 = rets[-20:]
+            m20 = sum(r20) / len(r20)
+            v20 = math.sqrt(sum((r - m20) ** 2 for r in r20) / max(len(r20) - 1, 1))
+            m60 = sum(rets) / len(rets)
+            v60 = math.sqrt(sum((r - m60) ** 2 for r in rets) / max(len(rets) - 1, 1))
+            if v60 > 1e-6:
+                vol_exp = _clamp(v20 / v60, 0.35, 3.0)
+
+    high_52w = (
+        float(quote.high_52w)
+        if (_is_finite(quote.high_52w) and quote.high_52w > 0)  # type: ignore[operator]
+        else (max(ohlcv_highs) if len(ohlcv_highs) >= 60 else None)
+    )
+    dd_52w: float | None = None
+    if price is not None and high_52w is not None and high_52w > 0:
+        dd_52w = min(0.0, (price / high_52w - 1.0) * 100.0)
+
+    return clv, vol_exp, dd_52w
+
+
+def _compute_earnings_catalyst_signal(
+    news: list[NewsItem] | None,
+) -> tuple[float, str | None]:
+    """
+    Extract fresh (<=14d) earnings-call / MOPS filing / institutional target-price catalyst
+    from structured NewsItem records. Gracefully returns (0.0, None) when news is absent.
+    """
+    if not news:
+        return 0.0, None
+    from app.engine.sentiment import RETAIL_FORUM_SOURCES, _item_authority_weight, _parse_published_ts
+
+    timestamps = [_parse_published_ts(n.published_at) for n in news]
+    valid_ts = [t for t in timestamps if t is not None]
+    newest_ts = max(valid_ts) if valid_ts else None
+
+    weighted_sum = 0.0
+    total_w = 0.0
+    for item, ts in zip(news, timestamps):
+        if item.category not in ("法說會與季報", "專家觀點"):
+            continue
+        if any(f in f"{item.source} {item.title}" for f in RETAIL_FORUM_SOURCES):
+            continue
+        if not _is_finite(item.sentiment_score):
+            continue
+        recency_w = 1.0
+        if newest_ts is not None:
+            if ts is not None:
+                age_days = max(0.0, (newest_ts - ts) / 86400.0)
+                if age_days > 14.0:
+                    continue
+                recency_w = max(0.35, 0.5 ** (age_days / 5.0))
+            else:
+                # Undated / malformed timestamp gets conservative weight rather than outranking dated items
+                recency_w = 0.50
+        w = _item_authority_weight(item) * recency_w
+        weighted_sum += float(item.sentiment_score) * w
+        total_w += w
+
+    if total_w <= 0.0:
+        return 0.0, None
+
+    avg_pol = weighted_sum / total_w
+    contrib = round(_clamp(avg_pol * 1.15, -0.85, 0.95), 2)
+    if contrib >= 0.30:
+        return contrib, "近期法說會財報與法人目標價觀點偏多催化"
+    if contrib <= -0.30:
+        return contrib, "近期法說財測或法人評等偏空壓抑"
+    return contrib, None
+
+
 def _extract_kronos_inputs(
     kronos_forecast: Any | None,
 ) -> tuple[str, int, int, float, float, list[dict[str, float | str]]] | None:
@@ -498,6 +660,7 @@ def generate_prediction(
     decision: DecisionOutput,
     horizon_days: int = 30,
     kronos_forecast: Any | None = None,
+    news: list[NewsItem] | None = None,
 ) -> StockPrediction:
     """
     Pure-Python, zero-LLM-token multi-factor stock price forecast engine (1D / 5D / 30D).
@@ -511,6 +674,7 @@ def generate_prediction(
     benchmarks = get_benchmarks_for_symbol(quote.symbol)
     price = quote.price if (_is_finite(quote.price) and quote.price > 0) else None  # type: ignore[operator]
     ma5, ma20, ma60, rsi_14, vol_pct, ret_20d, ret_60d = _extract_fallback_technicals(quote)
+    clv, vol_exp, dd_52w = _extract_candle_microstructure(quote, price)
     sym_upper = quote.symbol.upper()
     is_2x_etf = quote.is_etf and sym_upper.endswith("L")
     is_fin, _is_pure_bank, is_nf_def, is_defensive = _classify_sector_flags(quote)
@@ -607,11 +771,15 @@ def generate_prediction(
     tw_rate = macro.tw_policy_rate_pct if (macro is not None and _is_finite(macro.tw_policy_rate_pct)) else None
 
     # Gordon Growth / Fed Model DCF equity-duration fair P/E adjustment in restrictive rate regimes
+    # Includes convex WACC stress when US 10Y Treasury approaches/exceeds 4.75%-5.0%
     rate_pe_haircut = 0.0
     if not is_fin:
         tnx_excess = max(0.0, tnx_lvl - 4.0) if tnx_lvl is not None else 0.0
+        tnx_5pct_stress = max(0.0, tnx_lvl - 4.75) if tnx_lvl is not None else 0.0
+        if decision.fundamental_score >= 70.0:
+            tnx_5pct_stress *= 0.50
         cbc_pos = max(0.0, cbc_bp) if cbc_bp is not None else 0.0
-        rate_pe_haircut = _clamp(tnx_excess * 0.042 + cbc_pos * 0.0016, 0.0, 0.10)
+        rate_pe_haircut = _clamp(tnx_excess * 0.042 + tnx_5pct_stress * 0.055 + cbc_pos * 0.0016, 0.0, 0.12)
     eff_pe_ref = pe_ref * (1.0 - rate_pe_haircut)
 
     val_contrib_raw = 0.0
@@ -802,6 +970,23 @@ def generate_prediction(
         elif vix_lvl <= 13.5:
             tech_contrib -= 0.45
 
+    # Beta-Neutral Stock-Specific Volatility Expansion Risk Premium (vol20 / vol60, French-Schwert-Stambaugh)
+    if vol_exp is not None:
+        if vol_exp > 1.12 and decision.fundamental_score >= 48.0:
+            ve_bonus = min(1.8, (vol_exp - 1.12) * 2.4)
+            tech_contrib += ve_bonus
+            if ve_bonus >= 0.45:
+                trend_parts.append("短線波動擴張具風險溢酬修復空間")
+        elif vol_exp < 0.78:
+            tech_contrib -= min(0.45, (0.78 - vol_exp) * 1.5)
+
+    # Quality-Gated 52-Week High Drawdown Cushion (De Bondt & Thaler contrarian mean-reversion)
+    if dd_52w is not None and dd_52w < -10.0 and decision.fundamental_score >= 50.0:
+        dd_bonus = min(1.8, (-dd_52w - 10.0) * 0.08)
+        tech_contrib += dd_bonus
+        if dd_bonus >= 0.50:
+            trend_parts.append(f"自52週高點回檔 {abs(dd_52w):.0f}% 具基本面支撐修復")
+
     # Monetary Yield-Velocity, CBC Rate Transmission & USD/TWD Capital-Flow Adjustment
     if rate_fx_30d != 0.0:
         tech_contrib += rate_fx_30d
@@ -823,15 +1008,17 @@ def generate_prediction(
     trend_signal = "、".join(trend_parts) if trend_parts else "量價趨勢中性觀望"
     tech_detail = f"技術與籌碼訊號：{trend_signal}。"
 
-    # ── Factor 4: News, Earnings Call & Expert Sentiment Momentum (capped [-3.2%, +3.5%]) ──
+    # ── Factor 4: News, Earnings Call & Expert Sentiment Momentum (capped [-3.5%, +3.8%]) ──
     sent_delta = decision.sentiment_score - 50.0
-    sent_contrib = round(_clamp(sent_delta * 0.06, -3.2, 3.5), 2)
+    catalyst_30d, catalyst_note = _compute_earnings_catalyst_signal(news)
+    sent_contrib = round(_clamp(sent_delta * 0.06 + catalyst_30d, -3.5, 3.8), 2)
+    cat_clause = f"（{catalyst_note}）" if catalyst_note else ""
     if sent_contrib >= 1.0:
-        sent_detail = f"新聞與專家情緒得分 {decision.sentiment_score:.1f}/100，法說催化與法人觀點偏多。"
+        sent_detail = f"新聞與專家情緒得分 {decision.sentiment_score:.1f}/100，法說催化與法人觀點偏多{cat_clause}。"
     elif sent_contrib <= -1.0:
-        sent_detail = f"新聞與專家情緒得分 {decision.sentiment_score:.1f}/100，負面消息或總經緊縮壓抑短線買盤。"
+        sent_detail = f"新聞與專家情緒得分 {decision.sentiment_score:.1f}/100，負面消息或總經緊縮壓抑短線買盤{cat_clause}。"
     else:
-        sent_detail = f"新聞與專家情緒得分 {decision.sentiment_score:.1f}/100，市場消息面維持中性。"
+        sent_detail = f"新聞與專家情緒得分 {decision.sentiment_score:.1f}/100，市場消息面維持中性{cat_clause}。"
 
     # ── Optional Kronos K-line Foundation Model Signal ──
     kronos_parsed = _extract_kronos_inputs(kronos_forecast)
@@ -979,6 +1166,18 @@ def generate_prediction(
         else 0.0
     )
     rate_1d_nudge = _clamp(rate_fx_30d * 0.04, -0.10, 0.08)
+    catalyst_1d_nudge = _clamp(catalyst_30d * 0.25, -0.22, 0.22)
+
+    # Intraday Close Location Value (CLV) closing-auction liquidity reversal (consistent across 2022-2026)
+    clv_1d = 0.0
+    if clv is not None:
+        vol_amp = _clamp(1.0 + max(0.0, vol_ratio - 1.25) * 0.20, 1.0, 1.25)
+        clv_1d = _clamp(-clv * 0.22 * vol_amp, -0.28, 0.28)
+        if clv >= 0.75 and vol_ratio >= 1.25:
+            mr_notes.append("收盤逼近當日高點留意短線獲利調節")
+        elif clv <= -0.75 and vol_ratio >= 1.25:
+            mr_notes.append("爆量長上影/收低釋放短線超賣反彈")
+
     if macro_note is not None:
         # Cross-market lead-lag de-duplication: US TSM ADR / SOX already prices part of Taipei's prior daytime move
         overlap_k = 0.18 if (quote.is_etf or sym_upper == "2330") else (0.08 if is_defensive else 0.04)
@@ -987,21 +1186,36 @@ def generate_prediction(
             macro_1d
             - overlap_dedup
             + mr_1d * 0.35
+            + clv_1d
             + inst_score * 0.20
             + sent_contrib * 0.03
+            + catalyst_1d_nudge
             + fund_contrib * 0.015
             + drift_1d
             + rate_1d_nudge
         )
+        # Same-sign gap-up exhaustion damping when Taiwan already surged strongly before a bullish US cue
+        if raw_1d > 1.0 and chg_1d is not None and chg_1d > 1.5:
+            exhaustion_1d = _clamp((chg_1d - 1.5) * 0.06 * min(1.0, raw_1d / 2.0), 0.0, 0.35)
+            raw_1d -= exhaustion_1d
+            if exhaustion_1d >= 0.12:
+                mr_notes.append("前日大漲後隔夜追高易逢獲利了結")
     else:
         raw_1d = (
             mr_1d * 0.38
+            + clv_1d
             + inst_score * 0.20
             + sent_contrib * 0.03
+            + catalyst_1d_nudge
             + fund_contrib * 0.015
             + drift_1d
             + rate_1d_nudge
         )
+
+    # Empirical downside tail concavity calibration (prevents overshooting on sharp crash days; scaled 2x for 2x ETFs)
+    downside_knee = -4.4 if is_2x_etf else -2.2
+    if raw_1d < downside_knee:
+        raw_1d = downside_knee + (raw_1d - downside_knee) * 0.72
 
     # Regime-gated Kronos 1D ensemble blend
     w_k_1d = 0.0
@@ -1115,13 +1329,23 @@ def generate_prediction(
     )
     macro_5d = (macro_1d * 0.72) if macro_note is not None else 0.0
     def_5d = _clamp(-dev_ma20 * 0.04, -0.30, 0.30) if is_nf_def else 0.0
+    clv_5d = _clamp(-clv * 0.34, -0.38, 0.38) if clv is not None else 0.0
+    ve_5d = (
+        _clamp((vol_exp - 1.15) * 0.60, 0.0, 0.45)
+        if (vol_exp is not None and vol_exp > 1.15 and decision.fundamental_score >= 48.0)
+        else 0.0
+    )
+    catalyst_5d = _clamp(catalyst_30d * 0.45, -0.40, 0.40)
 
     raw_5d = (
         macro_5d
         + mr_5d * 0.50
+        + clv_5d
+        + ve_5d
         + rs_5d
         + inst_score * 0.45
         + sent_contrib * 0.10
+        + catalyst_5d
         + fund_contrib * 0.08
         + val_contrib * 0.05
         + rate_fx_30d * 0.22

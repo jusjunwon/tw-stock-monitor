@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Literal
 
 from app.models import NewsItem, SentimentLabel
@@ -78,6 +79,27 @@ BULLISH_TERMS: dict[str, float] = {
     "亮眼": 1.2,
     "回溫": 1.0,
     "看漲": 1.3,
+    "目標價上看": 1.7,
+    "目標價調升": 1.8,
+    "維持買進": 1.4,
+    "重申買進": 1.5,
+    "外資回補": 1.5,
+    "外資回頭": 1.4,
+    "連買": 1.3,
+    "現金流穩健": 1.3,
+    "自由現金流": 1.0,
+    "剛性需求": 1.3,
+    "先進封裝": 1.2,
+    "CoWoS": 1.2,
+    "ASIC": 1.1,
+    "AI機櫃": 1.3,
+    "年底作帳": 1.1,
+    "集團作帳": 1.1,
+    "房市鬆綁": 1.3,
+    "取消第二戶": 1.2,
+    "營收創高": 1.8,
+    "單季新高": 1.8,
+    "超越財測": 1.9,
 }
 
 BEARISH_TERMS: dict[str, float] = {
@@ -141,6 +163,20 @@ BEARISH_TERMS: dict[str, float] = {
     "匯損": 1.3,
     "停工": 1.7,
     "成本上升": 1.2,
+    "開高走低": 1.3,
+    "爆量黑K": 1.5,
+    "長上影線": 1.2,
+    "解套賣壓": 1.3,
+    "賣壓湧現": 1.3,
+    "期貨空單": 1.2,
+    "淨空單": 1.1,
+    "盤後重挫": 1.7,
+    "資本支出疑慮": 1.5,
+    "AI泡沫": 1.6,
+    "現金流惡化": 1.6,
+    "負債比高": 1.3,
+    "殖利率逼近5%": 1.4,
+    "月線反壓": 1.2,
 }
 
 # Phrases that override/negate positive terms if present
@@ -156,6 +192,12 @@ NEGATION_PHRASES: dict[str, float] = {
     "外資轉賣": -1.4,
     "由買轉賣": -1.3,
     "轉賣": -1.1,
+    "利多不漲": -1.4,
+    "盤後反跌": -1.6,
+    "反向下跌": -1.5,
+    "功敗垂成": -1.2,
+    "高檔反轉": -1.4,
+    "獲利了結": -1.1,
 }
 
 RETAIL_FORUM_SOURCES = ("股市爆料同學會", "Dcard", "PTT", "Mobile01")
@@ -176,6 +218,32 @@ AUTHORITATIVE_EXPERT_SOURCES = (
     "UAnalyze",
     "旺得富",
     "口袋證券",
+    "商周",
+    "今周刊",
+    "玩股網",
+    "凱基投顧",
+    "元大投顧",
+    "富邦投顧",
+    "群益投顧",
+    "高盛",
+    "摩根士丹利",
+    "大摩",
+    "小摩",
+    "花旗",
+    "瑞銀",
+    "野村",
+    "FactSet",
+)
+
+
+_SORTED_NEGATION_PHRASES: tuple[tuple[str, float], ...] = tuple(
+    sorted(NEGATION_PHRASES.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+_SORTED_BEARISH_TERMS: tuple[tuple[str, float], ...] = tuple(
+    sorted(BEARISH_TERMS.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
+_SORTED_BULLISH_TERMS: tuple[tuple[str, float], ...] = tuple(
+    sorted(BULLISH_TERMS.items(), key=lambda kv: len(kv[0]), reverse=True)
 )
 
 
@@ -198,10 +266,10 @@ def classify_text_sentiment(
     neg_score = 0.0
     matched: list[str] = []
 
-    # First check explicit negation / compound overrides
+    # First check explicit negation / compound overrides (longest-first to avoid shorter substrings masking compounds)
     masked_title = title_text
     masked_body = body_text
-    for phrase, weight in NEGATION_PHRASES.items():
+    for phrase, weight in _SORTED_NEGATION_PHRASES:
         hit = False
         if phrase in masked_title:
             neg_score += abs(weight) * 1.5
@@ -214,7 +282,7 @@ def classify_text_sentiment(
         if hit:
             matched.append(f"利空:{phrase}")
 
-    for term, weight in BEARISH_TERMS.items():
+    for term, weight in _SORTED_BEARISH_TERMS:
         hit = False
         if term in masked_title:
             neg_score += weight * 1.5
@@ -227,13 +295,15 @@ def classify_text_sentiment(
         if hit:
             matched.append(f"利空:{term}")
 
-    for term, weight in BULLISH_TERMS.items():
+    for term, weight in _SORTED_BULLISH_TERMS:
         hit = False
         if term in masked_title:
             pos_score += weight * 1.5
+            masked_title = masked_title.replace(term, " ")
             hit = True
         if term in masked_body:
             pos_score += weight
+            masked_body = masked_body.replace(term, " ")
             hit = True
         if hit:
             matched.append(f"利多:{term}")
@@ -317,8 +387,25 @@ def _item_authority_weight(item: NewsItem) -> float:
     return w
 
 
+def _parse_published_ts(raw: str | None) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
 def aggregate_sentiment(news_items: list[NewsItem]) -> dict[str, int | float | str]:
-    """Compute authority-weighted overall sentiment score (0-100) and breakdown across news items."""
+    """Compute authority- and recency-weighted overall sentiment score (0-100) and breakdown across news items."""
     if not news_items:
         return {
             "total": 0,
@@ -334,13 +421,34 @@ def aggregate_sentiment(news_items: list[NewsItem]) -> dict[str, int | float | s
     bearish = sum(1 for n in news_items if n.sentiment == "利空")
     neutral = sum(1 for n in news_items if n.sentiment == "中立")
 
-    weights = [_item_authority_weight(n) for n in news_items]
-    total_w = sum(weights)
-    avg_polarity = (
-        sum(n.sentiment_score * w for n, w in zip(news_items, weights)) / total_w
-        if total_w > 0
-        else 0.0
-    )
+    # 7-day half-life time decay relative to the newest item in the batch (deterministic across backtests/tests)
+    timestamps = [_parse_published_ts(n.published_at) for n in news_items]
+    valid_ts = [t for t in timestamps if t is not None]
+    newest_ts = max(valid_ts) if valid_ts else None
+
+    weighted_sum = 0.0
+    total_w = 0.0
+    for n, ts in zip(news_items, timestamps):
+        score_raw = n.sentiment_score
+        if (
+            not isinstance(score_raw, (int, float))
+            or isinstance(score_raw, bool)
+            or not math.isfinite(float(score_raw))
+        ):
+            continue
+        w = _item_authority_weight(n)
+        if newest_ts is not None:
+            if ts is not None:
+                age_days = max(0.0, (newest_ts - ts) / 86400.0)
+                recency_w = max(0.35, 0.5 ** (age_days / 7.0))
+            else:
+                # Undated / malformed timestamp gets conservative weight rather than outranking fresh dated items
+                recency_w = 0.50
+            w *= recency_w
+        weighted_sum += float(score_raw) * w
+        total_w += w
+
+    avg_polarity = (weighted_sum / total_w) if total_w > 0 else 0.0
 
     # Map polarity [-1, +1] -> [0, 100] with gentle scaling so extreme headlines reach ~85-95 / ~10-20
     score_100 = round(max(0.0, min(100.0, 50.0 + avg_polarity * 65.0)), 1)

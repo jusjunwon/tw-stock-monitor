@@ -144,6 +144,19 @@ def build_panel(cache: dict) -> pd.DataFrame:
         ma60 = c.rolling(60).mean()
         vol60 = c.pct_change().rolling(60).std() * math.sqrt(252.0) * 100.0
         avg_vol20 = v.rolling(20).mean()
+        high_252 = df["High"].rolling(252, min_periods=60).max()
+        low_252 = df["Low"].rolling(252, min_periods=60).min()
+        ohlcv_all = [
+            {
+                "date": df.index[j].strftime("%Y-%m-%d"),
+                "open": float(df["Open"].iloc[j]),
+                "high": float(df["High"].iloc[j]),
+                "low": float(df["Low"].iloc[j]),
+                "close": float(df["Close"].iloc[j]),
+                "volume": float(df["Volume"].iloc[j]) if pd.notna(df["Volume"].iloc[j]) else 0.0,
+            }
+            for j in range(len(df))
+        ]
 
         delta = c.diff()
         gain = delta.clip(lower=0).rolling(14).mean()
@@ -236,8 +249,11 @@ def build_panel(cache: dict) -> pd.DataFrame:
                 return_60d=float(ret60.iloc[i]) if pd.notna(ret60.iloc[i]) else None,
                 rsi_14=float(rsi14.iloc[i]) if pd.notna(rsi14.iloc[i]) else 50.0,
                 volatility_pct=float(vol60.iloc[i]) if pd.notna(vol60.iloc[i]) else 25.0,
+                high_52w=float(high_252.iloc[i]) if pd.notna(high_252.iloc[i]) else None,
+                low_52w=float(low_252.iloc[i]) if pd.notna(low_252.iloc[i]) else None,
                 last_trade_date=dt_str,
                 overnight_macro=macro_snap,
+                ohlcv_history=ohlcv_all[max(0, i - 64) : i + 1],
             )
             pred = generate_prediction(q, neutral_raw, [], neutral_decision)
             rows.append(
