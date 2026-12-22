@@ -4,17 +4,19 @@ import argparse
 import math
 import pickle
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+import httpx
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from app.config import KNOWN_TICKERS, LARGE_CAP_UNIVERSE
+from app.config import KNOWN_TICKERS, LARGE_CAP_UNIVERSE, compute_decayed_cbc_change_bp
 from app.engine.predictor import generate_prediction
 from app.models import (
     DecisionOutput,
@@ -23,6 +25,7 @@ from app.models import (
     QuoteSnapshot,
     RawFinancialMetrics,
 )
+from app.providers.market_data import HTTP_HEADERS, TWSE_MI_INDEX_URL, _safe_float, _safe_int
 
 DEFAULT_CACHE_PATH = BACKEND_ROOT / "data" / "backtest_cache.pkl"
 REQUIRED_MACROS = ["^GSPC", "^SOX", "TSM", "^VIX", "^TWII", "^TNX", "^IRX", "TWD=X"]
@@ -47,12 +50,89 @@ def point_in_time_cbc_state(dt: pd.Timestamp) -> tuple[float, float]:
     for d_eff, r_val, chg_bp in CBC_POLICY_SCHEDULE:
         if dt >= d_eff:
             rate = r_val
-            days_since = (dt - d_eff).days
-            if 0 <= days_since <= 45:
-                active_chg = chg_bp * max(0.0, 1.0 - days_since / 45.0)
-            else:
-                active_chg = 0.0
-    return rate, round(active_chg, 2)
+            active_chg = compute_decayed_cbc_change_bp(d_eff, chg_bp, as_of=dt)
+    return rate, active_chg
+
+
+def _patch_recent_tw_bars_from_mi_index(
+    stocks: dict[str, pd.DataFrame],
+    macros: dict[str, pd.DataFrame],
+    lookback_weekdays: int = 5,
+) -> int:
+    """Patch recent missing or NaN Taiwan stock / ^TWII bars using official TWSE MI_INDEX."""
+    tw_tz = timezone(timedelta(hours=8))
+    today_tw = datetime.now(tw_tz).date()
+    patched_cells = 0
+    checked_weekdays = 0
+    try:
+        with httpx.Client(timeout=10.0, headers=HTTP_HEADERS) as client:
+            for offset in range(12):
+                if checked_weekdays >= lookback_weekdays:
+                    break
+                dt_obj = today_tw - timedelta(days=offset)
+                if dt_obj.weekday() >= 5:
+                    continue
+                checked_weekdays += 1
+                resp = client.get(
+                    TWSE_MI_INDEX_URL,
+                    params={"date": dt_obj.strftime("%Y%m%d"), "type": "ALLBUT0999", "response": "json"},
+                )
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                if payload.get("stat") != "OK" or not payload.get("tables"):
+                    continue
+                ts = pd.Timestamp(dt_obj)
+                for tbl in payload["tables"]:
+                    title = str(tbl.get("title", ""))
+                    if "價格指數(臺灣證券交易所)" in title and tbl.get("data") and "^TWII" in macros:
+                        for idx_row in tbl["data"]:
+                            if idx_row and "發行量加權股價指數" in str(idx_row[0]):
+                                t_close = _safe_float(idx_row[1])
+                                if t_close is not None and t_close > 0:
+                                    twii_df = macros["^TWII"]
+                                    needs_patch = (ts not in twii_df.index) or pd.isna(twii_df.loc[ts, "Close"])
+                                    if needs_patch:
+                                        twii_df.loc[ts, ["Open", "High", "Low", "Close", "Volume"]] = [
+                                            t_close,
+                                            t_close,
+                                            t_close,
+                                            t_close,
+                                            0.0,
+                                        ]
+                                        macros["^TWII"] = twii_df.sort_index()
+                                        patched_cells += 1
+                                break
+                    if "每日收盤行情" not in title or not tbl.get("data"):
+                        continue
+                    for row in tbl["data"]:
+                        if not isinstance(row, list) or len(row) < 9:
+                            continue
+                        code = str(row[0]).strip().upper()
+                        if code not in stocks:
+                            continue
+                        close_p = _safe_float(row[8])
+                        if close_p is None or close_p <= 0:
+                            continue
+                        df = stocks[code]
+                        needs_patch = (ts not in df.index) or pd.isna(df.loc[ts, "Close"])
+                        if needs_patch:
+                            open_p = _safe_float(row[5]) or close_p
+                            high_p = _safe_float(row[6]) or max(open_p, close_p)
+                            low_p = _safe_float(row[7]) or min(open_p, close_p)
+                            vol_p = float(_safe_int(row[2]) or 0)
+                            df.loc[ts, ["Open", "High", "Low", "Close", "Volume"]] = [
+                                open_p,
+                                high_p,
+                                low_p,
+                                close_p,
+                                vol_p,
+                            ]
+                            stocks[code] = df.sort_index()
+                            patched_cells += 1
+    except Exception as exc:
+        print(f"Warning: TWSE MI_INDEX patch skipped due to error: {exc}")
+    return patched_cells
 
 
 def ensure_cache(cache_path: Path, period: str = "5y", refresh: bool = False) -> dict:
@@ -78,6 +158,10 @@ def ensure_cache(cache_path: Path, period: str = "5y", refresh: bool = False) ->
         if df is not None and not df.empty:
             df.index = df.index.tz_localize(None).normalize()
             macros[m] = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+
+    patched = _patch_recent_tw_bars_from_mi_index(stocks, macros)
+    if patched:
+        print(f"Patched {patched} missing/NaN recent Taiwan bars from official TWSE MI_INDEX.")
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"stocks": stocks, "macros": macros}

@@ -126,7 +126,7 @@ def _compute_overnight_macro_1d(
     sym = quote.symbol.upper()
     is_2x_etf = quote.is_etf and sym.endswith("L")
     is_tsmc = sym == "2330"
-    _is_fin, _is_bank, _is_nf_def, is_defensive = _classify_sector_flags(quote)
+    is_fin, _is_bank, is_nf_def, _is_defensive = _classify_sector_flags(quote)
     valid_vol = vol_pct if (_is_finite(vol_pct) and vol_pct is not None and vol_pct > 0) else None
 
     # In-sample (2022-2025.01) Ridge/OLS-calibrated sector-specific betas with volatility scaling
@@ -143,14 +143,19 @@ def _compute_overnight_macro_1d(
         w_spx, w_sox, w_tsm, w_vix, w_tnx, w_fx = 0.03, 0.17, 0.20, -0.026, -0.008, -0.08
         vol_scale = 1.0
         macro_cap = 4.5
-    elif is_defensive:
+    elif is_nf_def:
+        # Domestic telecom/consumer defensives have minimal US semiconductor ADR transmission
+        w_spx, w_sox, w_tsm, w_vix, w_tnx, w_fx = 0.08, 0.00, 0.00, -0.010, -0.002, -0.02
+        vol_scale = _clamp(((valid_vol or 16.0) / 16.0) ** 0.45, 0.70, 1.25)
+        macro_cap = 2.0
+    elif is_fin:
         w_spx, w_sox, w_tsm, w_vix, w_tnx, w_fx = 0.16, 0.03, 0.03, -0.024, -0.005, -0.05
         vol_scale = _clamp(((valid_vol or 22.0) / 22.0) ** 0.50, 0.72, 1.40)
         macro_cap = 4.0
     else:
-        w_spx, w_sox, w_tsm, w_vix, w_tnx, w_fx = 0.00, 0.27, 0.06, -0.032, -0.008, -0.07
-        vol_scale = _clamp(((valid_vol or 32.0) / 32.0) ** 0.55, 0.72, 1.50)
-        macro_cap = 5.5
+        w_spx, w_sox, w_tsm, w_vix, w_tnx, w_fx = 0.00, 0.25, 0.055, -0.030, -0.008, -0.07
+        vol_scale = _clamp(((valid_vol or 32.0) / 32.0) ** 0.50, 0.72, 1.38)
+        macro_cap = 5.2
 
     contrib = 0.0
     parts: list[str] = []
@@ -309,6 +314,14 @@ def _compute_monetary_rate_fx_context(
             if boost >= 0.30:
                 notes.append(f"美債殖利率回落舒緩估值 (+{boost:.2f}%)")
 
+    # 1b. Sustained restrictive global risk-free rate hurdle (^TNX > 4.75%, ERP & duration compression for non-financials)
+    if tnx_lvl is not None and tnx_lvl > 4.75 and not is_fin:
+        lvl_scale = 1.35 if is_2x_etf else (0.35 if is_nf_def else 1.0)
+        lvl_drag = _clamp((tnx_lvl - 4.75) * 2.8 * lvl_scale, 0.0, 1.65)
+        contrib -= lvl_drag
+        if lvl_drag >= 0.28:
+            notes.append(f"美債10Y處 {tnx_lvl:.2f}% 限制性高利率區間壓抑評價 (-{lvl_drag:.2f}%)")
+
     # 2. Open-economy USD/TWD 20D capital flow (rising USD/TWD = TWD depreciation = FINI outflow headwind)
     if twd_r20 is not None:
         fx_mag = max(0.0, abs(twd_r20) - 0.40)
@@ -396,7 +409,7 @@ def _compute_monetary_rate_fx_context(
     else:
         macro_summary = None
 
-    return _clamp(contrib, -2.4, 1.5), notes, macro_summary
+    return _clamp(contrib, -3.0, 1.5), notes, macro_summary
 
 
 def _extract_fallback_technicals(
@@ -1030,14 +1043,15 @@ def generate_prediction(
 
     # ── Total Predicted 30-Trading-Day Return (%) with Bayesian Shrinkage (0.78x) ──
     raw_total = (fund_contrib + val_contrib + tech_contrib + sent_contrib) * 0.78 + k_30d_contrib
-    # Modest long-run equity drift (smoothly ramped to avoid cliff discontinuity)
+    # Modest long-run equity drift (smoothly ramped to avoid cliff discontinuity and damped in restrictive ^TNX > 4.75% regimes)
+    tnx_drift_damp = _clamp(1.0 - max(0.0, (tnx_lvl or 0.0) - 4.75) / 0.30, 0.0, 1.0)
     not_bear_breakdown = (ma60 is None) or (price is None) or (price >= ma60 * 0.95)
     if (
         price is not None
         and decision.fundamental_score >= 48.0
         and (not_bear_breakdown or (vix_lvl is not None and vix_lvl >= 24.0))
     ):
-        drift_gate_30d = _clamp((raw_total + 2.0) / 2.0, 0.0, 1.0)
+        drift_gate_30d = _clamp((raw_total + 2.0) / 2.0, 0.0, 1.0) * tnx_drift_damp
         raw_total += 1.15 * drift_gate_30d
     predicted_return_pct = round(_clamp(raw_total, -18.0, 22.0), 2)
     direction = _direction_from_return(predicted_return_pct)
@@ -1133,7 +1147,7 @@ def generate_prediction(
     z_1d = 0.0
     if chg_1d is not None:
         z_1d = chg_1d / max(sigma_1d, 0.8)
-        mr_1d += -_clamp(chg_1d * 0.06, -0.60, 0.60)
+        mr_1d += -_clamp(chg_1d * 0.035, -0.45, 0.45)
 
         if abs(z_1d) >= 1.5:
             mr_1d += -math.copysign(min(0.42, (abs(z_1d) - 1.5) * 0.22), z_1d)
@@ -1147,7 +1161,7 @@ def generate_prediction(
 
     if price is not None and ma5 is not None and ma5 > 0:
         # Volatility-normalized MA5 mean-reversion (consistent across market regimes)
-        mr_1d += -_clamp(z_ma5 * 0.16, -0.42, 0.42)
+        mr_1d += -_clamp(z_ma5 * 0.14, -0.38, 0.38)
 
     if rsi_14 is not None:
         if rsi_14 <= 35.0:
@@ -1348,12 +1362,12 @@ def generate_prediction(
         + catalyst_5d
         + fund_contrib * 0.08
         + val_contrib * 0.05
-        + rate_fx_30d * 0.22
+        + rate_fx_30d * 0.28
         - lev_drag_30d * 0.18
         + def_5d
     )
     if price is not None and decision.fundamental_score >= 48.0:
-        drift_gate_5d = _clamp((raw_5d + 1.0) / 1.0, 0.0, 1.0)
+        drift_gate_5d = _clamp((raw_5d + 1.0) / 1.0, 0.0, 1.0) * tnx_drift_damp
         raw_5d += 0.26 * drift_gate_5d
     if kronos_parsed is not None and w_k_5d > 0.0:
         raw_5d = (1.0 - w_k_5d) * raw_5d + w_k_5d * _clamp(kronos_parsed[4], -6.0, 6.0)

@@ -2242,3 +2242,159 @@ def test_earnings_catalyst_and_microstructure_edge_cases_and_db_hydration(tmp_pa
     hydrated = db._hydrate_report(legacy_report)
     assert hydrated.prediction is not None
     assert "偏多催化" in hydrated.prediction.factors[3].detail
+
+
+def test_non_fin_defensive_decoupled_from_financials_and_tech_in_overnight_macro():
+    """Non-financial defensives (2412/1216) must have zero SOX/TSM beta and much lower US impulse than financials & tech."""
+    from app.engine.predictor import _compute_overnight_macro_1d
+
+    pure_semi_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-22",
+        sp500_change_pct=0.0,
+        sox_change_pct=8.0,
+        tsm_adr_change_pct=7.0,
+        vix_change_pct=0.0,
+        is_fresh_for_tw=True,
+    )
+    broad_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-22",
+        sp500_change_pct=2.5,
+        sox_change_pct=8.0,
+        tsm_adr_change_pct=7.0,
+        vix_change_pct=-12.0,
+        is_fresh_for_tw=True,
+    )
+
+    q_tel = QuoteSnapshot(
+        symbol="2412",
+        name="中華電",
+        sector="電信通訊",
+        is_etf=False,
+        price=125.0,
+        overnight_macro=pure_semi_macro,
+    )
+    q_fin = QuoteSnapshot(
+        symbol="2881",
+        name="富邦金",
+        sector="金融保險",
+        is_etf=False,
+        price=130.0,
+        overnight_macro=pure_semi_macro,
+    )
+    q_tech = QuoteSnapshot(
+        symbol="2454",
+        name="聯發科",
+        sector="IC 設計",
+        is_etf=False,
+        price=1400.0,
+        overnight_macro=pure_semi_macro,
+    )
+
+    c_tel_semi, _ = _compute_overnight_macro_1d(q_tel, vol_pct=14.0)
+    c_fin_semi, _ = _compute_overnight_macro_1d(q_fin, vol_pct=22.0)
+    c_tech_semi, _ = _compute_overnight_macro_1d(q_tech, vol_pct=36.0)
+    assert c_tel_semi == 0.0
+    assert c_fin_semi > 0.3
+    assert c_tech_semi > 1.8
+
+    c_tel_broad, _ = _compute_overnight_macro_1d(q_tel.model_copy(update={"overnight_macro": broad_macro}), vol_pct=14.0)
+    c_fin_broad, _ = _compute_overnight_macro_1d(q_fin.model_copy(update={"overnight_macro": broad_macro}), vol_pct=22.0)
+    assert 0.0 < c_tel_broad < c_fin_broad * 0.45
+
+
+def test_restrictive_high_tnx_level_regime_drags_duration_smoothly():
+    """Sustained ^TNX > 4.75% (even with zero 20D/60D velocity) must smoothly damp 5D/30D returns, more for tech/2x ETF than defensives."""
+    import math
+
+    raw = RawFinancialMetrics(eps=25.0, gross_margin=45.0, pe_ratio=18.0, revenue_yoy=15.0, revenue_qoq=5.0)
+    q_tech = QuoteSnapshot(
+        symbol="2454",
+        name="聯發科",
+        sector="IC 設計",
+        is_etf=False,
+        price=1400.0,
+        ma5=1390.0,
+        ma20=1380.0,
+        ma60=1350.0,
+        rsi_14=55.0,
+        volatility_pct=34.0,
+    )
+    q_def = q_tech.model_copy(update={"symbol": "2412", "name": "中華電", "sector": "電信通訊", "volatility_pct": 14.0})
+    m_tech = analyze_financial_metrics(q_tech, raw)
+    d_tech = generate_decision(q_tech, m_tech, [], _make_sentiment(55.0, "中立"))
+    m_def = analyze_financial_metrics(q_def, raw)
+    d_def = generate_decision(q_def, m_def, [], _make_sentiment(55.0, "中立"))
+
+    normal_macro = OvernightMacroSnapshot(
+        trade_date="2026-12-22",
+        us_10y_yield=4.20,
+        us_10y_20d_change_bp=0.0,
+        us_10y_60d_change_bp=0.0,
+        is_fresh_for_tw=False,
+    )
+    restrictive_macro = normal_macro.model_copy(update={"us_10y_yield": 5.05})
+
+    p_tech_norm = generate_prediction(q_tech.model_copy(update={"overnight_macro": normal_macro}), raw, m_tech, d_tech)
+    p_tech_hi = generate_prediction(q_tech.model_copy(update={"overnight_macro": restrictive_macro}), raw, m_tech, d_tech)
+    p_def_norm = generate_prediction(q_def.model_copy(update={"overnight_macro": normal_macro}), raw, m_def, d_def)
+    p_def_hi = generate_prediction(q_def.model_copy(update={"overnight_macro": restrictive_macro}), raw, m_def, d_def)
+
+    tech_drop = p_tech_norm.predicted_return_pct - p_tech_hi.predicted_return_pct
+    def_drop = p_def_norm.predicted_return_pct - p_def_hi.predicted_return_pct
+    assert tech_drop > 1.2
+    assert tech_drop > def_drop + 0.35
+    assert "限制性高利率區間" in p_tech_hi.trend_signal
+    assert p_tech_hi.short_term is not None and p_tech_norm.short_term is not None
+    assert p_tech_hi.short_term.predicted_return_pct < p_tech_norm.short_term.predicted_return_pct
+
+    # Smoothness across 4.65 -> 5.05 (no cliff jumps)
+    preds = [
+        generate_prediction(
+            q_tech.model_copy(update={"overnight_macro": normal_macro.model_copy(update={"us_10y_yield": y})}),
+            raw,
+            m_tech,
+            d_tech,
+        ).predicted_return_pct
+        for y in (4.65, 4.75, 4.85, 4.95, 5.05)
+    ]
+    assert all(math.isfinite(v) for v in preds)
+    assert max(abs(preds[i] - preds[i - 1]) for i in range(1, len(preds))) < 0.85
+
+
+@pytest.mark.asyncio
+async def test_cbc_decay_parity_and_us_intraday_macro_ttl(monkeypatch):
+    """CBC rate impulse decays linearly over 45 days in live OvernightMacroCache, and US regular hours shorten TTL."""
+    from datetime import datetime, timezone
+    from app.config import compute_decayed_cbc_change_bp
+    from app.providers.market_data import OvernightMacroCache, _is_us_regular_session
+
+    assert compute_decayed_cbc_change_bp("2026-12-17", 12.5, as_of="2026-12-17") == 12.5
+    assert compute_decayed_cbc_change_bp("2026-12-17", 12.5, as_of="2026-12-22") == 11.11
+    assert compute_decayed_cbc_change_bp("2026-12-17", 12.5, as_of="2027-01-31") == 0.0
+    assert compute_decayed_cbc_change_bp("2026-12-17", 12.5, as_of="2026-12-10") == 0.0
+    assert compute_decayed_cbc_change_bp("bad-date", 12.5, as_of="2026-12-22") == 0.0
+    assert compute_decayed_cbc_change_bp("2026-12-17", float("nan"), as_of="2026-12-22") == 0.0
+    assert compute_decayed_cbc_change_bp("2026-12-17", True, as_of="2026-12-22") == 0.0  # type: ignore[arg-type]
+
+    # Live OvernightMacroCache applies the same decay using tw_last_trade_date
+    cache = OvernightMacroCache(ttl_seconds=1800, intraday_ttl_seconds=300)
+    cache._data = {"trade_date": "2026-12-22", "sp500_change_pct": 0.5}
+    cache._ts = 1e12
+    snap_fresh = await cache.get_snapshot("2026-12-17")
+    snap_stale = await cache.get_snapshot("2027-03-01")
+    assert snap_fresh is not None and snap_fresh.cbc_rate_change_bp == 12.5
+    assert snap_stale is not None and snap_stale.cbc_rate_change_bp == 0.0
+
+    # US regular session detection (EST winter, EDT summer, after-hours, weekend)
+    assert _is_us_regular_session(datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)) is True  # Tue 10:00 EST
+    assert _is_us_regular_session(datetime(2026, 7, 15, 14, 0, tzinfo=timezone.utc)) is True  # Wed 10:00 EDT
+    assert _is_us_regular_session(datetime(2026, 12, 22, 22, 0, tzinfo=timezone.utc)) is False  # Tue 17:00 EST
+    assert _is_us_regular_session(datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)) is False  # Saturday
+
+    # Intraday TTL (300s) triggers refresh after 400s during US regular session, but not when closed
+    cache._ts = 1000.0
+    monkeypatch.setattr("app.providers.market_data.time.monotonic", lambda: 1400.0)
+    monkeypatch.setattr("app.providers.market_data._is_us_regular_session", lambda: True)
+    assert cache._needs_refresh() is True
+    monkeypatch.setattr("app.providers.market_data._is_us_regular_session", lambda: False)
+    assert cache._needs_refresh() is False

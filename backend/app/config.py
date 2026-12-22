@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import os
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,43 @@ SENTIMENT_WEIGHT: float = 0.40
 # Overridable via environment variables for 24H container deployments without code edits.
 CBC_POLICY_RATE_PCT: float = float(os.environ.get("TW_MONITOR_CBC_RATE_PCT", "2.125"))
 CBC_LAST_RATE_CHANGE_BP: float = float(os.environ.get("TW_MONITOR_CBC_CHANGE_BP", "12.5"))
+CBC_LAST_DECISION_DATE: str = os.environ.get("TW_MONITOR_CBC_DECISION_DATE", "2026-12-17")
 FED_FUNDS_UPPER_PCT: float = float(os.environ.get("TW_MONITOR_FED_UPPER_PCT", "4.25"))
+
+
+def compute_decayed_cbc_change_bp(
+    decision_date: str | date | None,
+    change_bp: float,
+    as_of: str | date | None = None,
+    decay_days: int = 45,
+) -> float:
+    """Linearly decay a CBC policy-rate decision impulse (bps) to 0 over `decay_days` calendar days."""
+    if isinstance(change_bp, bool) or not isinstance(change_bp, (int, float)) or not math.isfinite(change_bp):
+        return 0.0
+    if not decision_date or decay_days <= 0:
+        return 0.0
+
+    def _to_date(val: str | date) -> date | None:
+        if isinstance(val, datetime):
+            return val.date()
+        if isinstance(val, date):
+            return val
+        try:
+            return date.fromisoformat(str(val).strip()[:10])
+        except ValueError:
+            return None
+
+    dec_dt = _to_date(decision_date)
+    if dec_dt is None:
+        return 0.0
+    as_of_dt = _to_date(as_of) if as_of is not None else None
+    if as_of_dt is None:
+        as_of_dt = datetime.now(timezone(timedelta(hours=8))).date()
+
+    days_since = (as_of_dt - dec_dt).days
+    if 0 <= days_since <= decay_days:
+        return round(float(change_bp) * max(0.0, 1.0 - days_since / float(decay_days)), 2)
+    return 0.0
 
 # Large-cap blue-chip screening threshold (default NT$100B = 1,000 億元 to exclude small/junk stocks)
 DEFAULT_MIN_MARKET_CAP_BILLION: float = 100.0

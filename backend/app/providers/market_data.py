@@ -12,10 +12,12 @@ import httpx
 import yfinance as yf
 
 from app.config import (
+    CBC_LAST_DECISION_DATE,
     CBC_LAST_RATE_CHANGE_BP,
     CBC_POLICY_RATE_PCT,
     KNOWN_TICKERS,
     classify_market_cap_tier,
+    compute_decayed_cbc_change_bp,
     get_fallback_market_cap,
     is_etf_symbol,
 )
@@ -468,12 +470,41 @@ class TWSECache:
             logger.warning("Failed to fetch TWSE MI_INDEX daily quotes: %s", exc)
 
 
+def _is_us_regular_session(now_utc: datetime | None = None) -> bool:
+    """Return True during US equity regular trading hours (Mon-Fri 09:30-16:05 America/New_York)."""
+    utc_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if utc_dt.tzinfo is None:
+        utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        et_dt = utc_dt.astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        yr = utc_dt.year
+        mar_1 = datetime(yr, 3, 1, tzinfo=timezone.utc)
+        dst_start = mar_1 + timedelta(days=(6 - mar_1.weekday()) % 7 + 7, hours=7)
+        nov_1 = datetime(yr, 11, 1, tzinfo=timezone.utc)
+        dst_end = nov_1 + timedelta(days=(6 - nov_1.weekday()) % 7, hours=6)
+        offset = timedelta(hours=-4 if dst_start <= utc_dt < dst_end else -5)
+        et_dt = utc_dt.astimezone(timezone(offset))
+    if et_dt.weekday() >= 5:
+        return False
+    mins = et_dt.hour * 60 + et_dt.minute
+    return (9 * 60 + 30) <= mins <= (16 * 60 + 5)
+
+
 class OvernightMacroCache:
     """In-memory TTL cache for overnight US market cues (^GSPC, ^SOX, TSM ADR)."""
 
-    def __init__(self, ttl_seconds: int = 1800, fail_backoff_seconds: int = 120) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = 1800,
+        fail_backoff_seconds: int = 120,
+        intraday_ttl_seconds: int = 300,
+    ) -> None:
         self.ttl = ttl_seconds
         self.fail_backoff = fail_backoff_seconds
+        self.intraday_ttl = intraday_ttl_seconds
         self._data: dict[str, Any] | None = None
         self._ts: float = 0.0
         self._fail_ts: float = 0.0
@@ -483,7 +514,8 @@ class OvernightMacroCache:
         now = time.monotonic()
         if self._fail_ts > 0 and (now - self._fail_ts) < self.fail_backoff:
             return False
-        return self._data is None or (now - self._ts) > self.ttl
+        effective_ttl = min(self.ttl, self.intraday_ttl) if _is_us_regular_session() else self.ttl
+        return self._data is None or (now - self._ts) > effective_ttl
 
     async def get_snapshot(
         self,
@@ -549,7 +581,11 @@ class OvernightMacroCache:
             usd_twd_change_pct=self._data.get("usd_twd_change_pct"),
             usd_twd_20d_change_pct=self._data.get("usd_twd_20d_change_pct"),
             tw_policy_rate_pct=CBC_POLICY_RATE_PCT,
-            cbc_rate_change_bp=CBC_LAST_RATE_CHANGE_BP,
+            cbc_rate_change_bp=compute_decayed_cbc_change_bp(
+                CBC_LAST_DECISION_DATE,
+                CBC_LAST_RATE_CHANGE_BP,
+                as_of=tw_last_trade_date,
+            ),
             is_fresh_for_tw=is_fresh,
         )
 
